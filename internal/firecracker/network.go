@@ -704,6 +704,11 @@ func (nm *NetworkManager) configureOVNNetwork(ctx context.Context, microvmID, ne
 		MACAddress:       macAddr,
 		AssignmentMethod: models.NetworkModeOVN,
 		SSHPort:          22, // Standard SSH port in OVN mode
+		BridgeName:       ovsIntegrationBridge,
+		// Record the device this function created. The config generator has its
+		// own fallback name, and two derivations of one name is how a VM ends up
+		// on the wrong interface.
+		TAPDevice: tapName,
 	}, nil
 }
 

@@ -204,7 +204,15 @@ func (cg *ConfigGenerator) generateNetworkInterfaces(microvm *models.MicroVMInst
 		} else {
 			hostDevName = ovnTAPName(microvm.ID) // fallback
 		}
-	case models.NetworkModeNAT, models.NetworkModeOVN:
+	case models.NetworkModeOVN:
+		// Recorded by ConfigureNetwork; fall back to the same derivation it
+		// uses, never to a generic name.
+		if microvm.Network.TAPDevice != "" {
+			hostDevName = microvm.Network.TAPDevice
+		} else {
+			hostDevName = ovnTAPName(microvm.ID)
+		}
+	case models.NetworkModeNAT:
 		hostDevName = ovnTAPName(microvm.ID)
 	case models.NetworkModeMACVLAN:
 		// Use the TAP device recorded in network info (includes proper macvlan name)

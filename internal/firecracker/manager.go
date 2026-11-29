@@ -907,7 +907,17 @@ runcmd:
 	// Step 4: Set up network interface (skip for DHCP/MACVLAN modes - already configured)
 	// For DHCP/MACVLAN modes, interface was already created by NetworkManager.ConfigureNetwork()
 	var tapName string
-	if microvm.Network.AssignmentMethod == models.NetworkModeDHCP || microvm.Network.AssignmentMethod == models.NetworkModeMACVLAN {
+	// Every mode ConfigureNetwork handles already has its interface created by
+	// this point: the TAP is on the bridge (DHCP/IPv6-only), the macvlan exists
+	// (MACVLAN), or the logical port is bound on br-int (OVN). Only NAT mode
+	// still needs one made here. Re-creating for any of the others attaches the
+	// VM to the NAT bridge instead of the network it was just given, which for
+	// OVN silently takes the VM off the overlay.
+	if microvm.Network.AssignmentMethod == models.NetworkModeDHCP ||
+		microvm.Network.AssignmentMethod == models.NetworkModeMACVLAN ||
+		microvm.Network.AssignmentMethod == models.NetworkModeIPv6Only ||
+		microvm.Network.AssignmentMethod == models.NetworkModeOVN ||
+		microvm.Network.AssignmentMethod == models.NetworkModePreWired {
 		// Use the interface that was already created (TAP for DHCP, macvlan for MACVLAN)
 		tapName = microvm.Network.TAPDevice
 		fmt.Printf("✅ Using existing %s interface: %s\n", microvm.Network.AssignmentMethod, tapName)
@@ -1147,12 +1157,20 @@ func (m *Manager) StartMicroVM(ctx context.Context, microvm *models.MicroVMInsta
 		return fmt.Errorf("cannot start VM %s: missing config at %s", microvm.ID, configPath)
 	}
 
-	// Ensure TAP device is ready before starting Firecracker
-	// This handles the case where TAP was deleted or not attached to bridge after reboot
-	if microvm.Network.TAPDevice != "" {
-		fmt.Printf("🔧 Ensuring TAP device %s is ready for VM %s...\n", microvm.Network.TAPDevice, microvm.ID)
+	// Ensure TAP device is ready before starting Firecracker.
+	// This handles the case where TAP was deleted or not attached to bridge after reboot.
+	//
+	// Only a bridge-backend VM may be re-attached here. On OVN the port's
+	// binding is the iface-id in the OVS DB, which ovn-controller owns and
+	// re-establishes itself: re-attaching would both double-claim the port and
+	// fail outright, because `ip link set dev X master br-int` cannot enslave an
+	// interface to an OVS bridge. A pre-wired VM's unit creates its own device.
+	if tap := microvm.Network.TAPDevice; tap != "" &&
+		microvm.Network.AssignmentMethod != models.NetworkModeOVN &&
+		microvm.Network.AssignmentMethod != models.NetworkModePreWired {
+		fmt.Printf("🔧 Ensuring TAP device %s is ready for VM %s...\n", tap, microvm.ID)
 		if err := m.networkManager.EnsureTAPReady(
-			microvm.Network.TAPDevice,
+			tap,
 			microvm.Network.BridgeName,
 			microvm.Network.BandwidthIngress,
 			microvm.Network.BandwidthEgress,
@@ -1818,6 +1836,14 @@ func (m *Manager) generateEnhancedConfig(microvm *models.MicroVMInstance, vmImag
 					if microvm.Network.TAPDevice != "" {
 						return microvm.Network.TAPDevice
 					}
+					// OVN's TAP is a different name from NAT's; deriving the
+					// wrong one here puts the guest on a bridge it was never given.
+					if microvm.Network.AssignmentMethod == models.NetworkModeOVN {
+						return ovnTAPName(microvm.ID)
+					}
+					if microvm.Network.AssignmentMethod == models.NetworkModePreWired {
+						return ""
+					}
 					// Fall back to legacy TAP naming for NAT mode
 					return m.tapNameFor(microvm.ID)
 				}(),
@@ -1897,10 +1923,21 @@ func (m *Manager) validateVMBoot(ctx context.Context, vmID, consoleLogPath, ipAd
 func (m *Manager) cleanupWithRecovery(ctx context.Context, microvm *models.MicroVMInstance, vmImage *images.VMImage, storagePaths *StoragePaths) {
 	var cleanupErrors []error
 
-	// Clean up TAP interface
-	tapName := m.tapNameFor(microvm.ID)
-	if err := m.networkManager.removeTAPInterface(tapName); err != nil {
-		cleanupErrors = append(cleanupErrors, fmt.Errorf("network cleanup failed: %w", err))
+	// Clean up TAP interface. Prefer the device the VM was actually given: the
+	// legacy name is only correct for NAT mode, and deleting that instead leaves
+	// the real interface orphaned on its bridge.
+	tapName := microvm.Network.TAPDevice
+	if tapName == "" {
+		if microvm.Network.AssignmentMethod == models.NetworkModeOVN {
+			tapName = ovnTAPName(microvm.ID)
+		} else {
+			tapName = m.tapNameFor(microvm.ID)
+		}
+	}
+	if tapName != "" {
+		if err := m.networkManager.removeTAPInterface(tapName); err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("network cleanup failed: %w", err))
+		}
 	}
 
 	if vmImage != nil {

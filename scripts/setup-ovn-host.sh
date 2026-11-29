@@ -13,6 +13,7 @@ set -euo pipefail
 
 BRIDGE="${VMLET_OVN_BRIDGE:-br-int}"
 NB_DB_SOCK="/var/run/ovn/ovnnb_db.sock"
+SB_DB_SOCK="/var/run/ovn/ovnsb_db.sock"
 OVN_DB_DIR="/var/lib/ovn"
 SYSTEMD_DIR="${VMLET_SYSTEMD_DIR:-/etc/systemd/system}"
 UNIT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/systemd/ovn"
@@ -156,6 +157,41 @@ ensure_bridge() {
     fi
 }
 
+# -------------------------------------------------------- controller -------
+# An ovn-controller that cannot reach the Southbound DB, or that has no way to
+# name its own tunnel endpoint, runs perfectly happily and does nothing: no
+# Chassis row is created, no port is ever bound to it, and no packet moves on
+# the overlay. On Ubuntu's packaging ovn-host.service is ExecStart=/bin/true,
+# so there is nothing else that fills these in for us.
+register_controller() {
+    local host_ip
+    host_ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "src") print $(i + 1)}' | head -n1)
+
+    log "registering ovn-controller with the Southbound DB"
+
+    # The controller discovers the SB DB from external_ids, the same way
+    # ovn-controller.service is started on the packaged units.
+    if have ovs-vsctl; then
+        as_root ovs-vsctl set open . external_ids:ovn-remote="unix:${SB_DB_SOCK}"
+        ok "ovn-remote set to ${SB_DB_SOCK}"
+
+        # Without an encap type and address the controller logs
+        # "Need to specify an encap type and ip" and refuses to create its
+        # Chassis. geneve is OVN's default encapsulation.
+        as_root ovs-vsctl set open . external_ids:ovn-encap-type=geneve
+        if [[ -n "$host_ip" ]]; then
+            as_root ovs-vsctl set open . external_ids:ovn-encap-ip="$host_ip"
+            ok "tunnel endpoint: geneve/${host_ip}"
+        else
+            as_root ovs-vsctl remove open . external_ids ovn-encap-ip
+            warn "could not determine a source address; ovn-controller will pick one"
+            ok "tunnel endpoint: geneve (address auto-detected)"
+        fi
+    else
+        warn "ovs-vsctl not available; cannot register the controller"
+    fi
+}
+
 # ----------------------------------------------------------------- units -------
 install_units() {
     # Debian/Ubuntu ship ovsdb-server + ovs-vswitchd inside openvswitch-switch,
@@ -240,6 +276,19 @@ verify() {
 
     if have ovn-controller && as_root systemctl is-active --quiet ovn-controller 2>/dev/null; then
         ok "ovn-controller is running"
+    else
+        err "ovn-controller is not running"
+        failed=1
+    fi
+
+    # The check that matters: a controller that never registered its Chassis is
+    # indistinguishable from a healthy one until a guest tries to pass traffic.
+    if have ovn-sbctl && as_root ovn-sbctl --columns=_uuid list Chassis 2>/dev/null | grep -q uuid; then
+        ok "ovn-controller registered a Chassis in the Southbound DB"
+    else
+        err "no Chassis in the Southbound DB: the overlay will not forward packets"
+        warn "check external_ids:ovn-remote (must point at ${SB_DB_SOCK}), ovn-encap-type and ovn-encap-ip"
+        failed=1
     fi
 
     if [[ "$failed" != "0" ]]; then
@@ -270,6 +319,10 @@ main() {
 
     install_units
     enable_services
+
+    # Must run after the services are up: the controller reads external_ids
+    # continuously, so this also repairs a host that was already installed.
+    register_controller
 
     # Keep runtime state on a documented path.
     run mkdir -p "$OVN_DB_DIR"

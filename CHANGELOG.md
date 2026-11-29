@@ -195,6 +195,22 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   previously forced on for everything except `lxdbr0`, which would have put a
   MASQUERADE rule on a bridge carrying real public ranges).
 
+- Two bugs that made OVN networking unusable end to end, both found by booting a
+  real VM on the overlay. VM creation attached the guest to a second, NAT-named
+  TAP on the host bridge instead of the OVN tap: the reuse-only branch of
+  CreateMicroVM listed only DHCP and MACVLAN, so an OVN VM fell into the
+  NAT-bridge else. The OVN network info now returns its TAP device and bridge,
+  and both config writers use the recorded device. Starting an OVN VM then
+  failed outright, because the start path tried to enslave `br-int`, an OVS
+  bridge, with `ip link set ... master`; it now skips TAP re-attachment for the
+  modes whose interface the platform does not own (OVN and pre-wired).
+- `scripts/setup-ovn-host.sh` registers the controller with the Southbound DB
+  (`external_ids:ovn-remote`) and names its tunnel endpoint
+  (`ovn-encap-type`/`ovn-encap-ip`), and now fails setup when no `Chassis` row
+  appears. Without those, an installed host runs a healthy-looking ovn-controller
+  that forwards nothing — the exact state this laptop was in, where the overlay
+  appeared correct in the Northbound DB and every packet died silently.
+
 ## [Unreleased]
 
 ### Added
