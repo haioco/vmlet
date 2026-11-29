@@ -211,6 +211,43 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   that forwards nothing — the exact state this laptop was in, where the overlay
   appeared correct in the Northbound DB and every packet died silently.
 
+- Floating IPs now work end to end, verified with a real guest on the overlay:
+  no internet before one is attached, internet in both directions afterwards,
+  and none again after it is detached. Five separate defects were hiding behind
+  each other, and each one left the Northbound database looking correct:
+  - `dnat_and_snat` replaces the DNAT-only floating IP. A DNAT-only row delivers
+    inbound packets but never translates the guest's replies, so the guest could
+    not originate traffic from its public address.
+  - The network's gateway now lives on the VM switch. `Logical_Router_Port` was
+    never created at all, and the switch port that referenced it sat on a
+    different segment from the guests, so no subnet could route anywhere.
+  - The router is pinned to a gateway chassis. Without `options:chassis` northd
+    programs the ARP responder for a public address and nothing else: no DNAT
+    and no SNAT, and `external_mac` made it worse by selecting distributed NAT.
+  - A provider uplink (`internal/ovn.EnsureUplink`) creates the localnet port,
+    the external router port, the default route and the gateway chassis from
+    `MICROVM_OVN_PROVIDER_BRIDGE` / `_EXTERNAL_CIDR` / `_EXTERNAL_GATEWAY`.
+    Unset, every VPC stays isolated, which is the intended default.
+  - DHCP now works, which was the real reason no guest had a default route:
+    joining the DNS servers with a space made northd emit a `put_dhcp_opts`
+    action OVS cannot parse, so no DHCP flow was installed and no guest ever
+    received an offer. A single address is emitted, and the explicit `netmask`
+    (which duplicated northd's derived one) is gone.
+- Overlay guests now boot from DHCP. `cloudinit.Config.UseDHCP` is set for OVN
+  VMs and, importantly, also bypasses the static-address branch of the
+  systemd-networkd writer — the file the guest actually reads is
+  `/etc/systemd/network/10-eth0.network`, not netplan, so editing only the
+  netplan output changed nothing. The static branch wrote the host's NAT gateway
+  (`192.168.100.1`), which is off-subnet on the overlay, and networkd rejects an
+  off-subnet gateway, leaving the guest with a connected subnet and no default
+  route.
+- Floating IPs survive restarts: the logical port name, the VM's network and the
+  address list are all read back from the Northbound DB when the in-process
+  cache is empty, instead of requiring an allocation that happened in this
+  process. Each VM's addresses are installed on its own network's router rather
+  than the default one, and attaching to an isolated VPC is refused with an
+  actionable error instead of silently writing a rule that does nothing.
+
 ## [Unreleased]
 
 ### Added

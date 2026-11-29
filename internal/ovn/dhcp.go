@@ -99,14 +99,15 @@ func dhcpOptions(spec DHCPSpec) (map[string]string, error) {
 		"lease_time": lease,
 		"router":     gateway,
 	}
-	if mask := netmaskToDotted(ipNet); mask != "0.0.0.0" {
-		options["netmask"] = mask
-	}
+	// netmask is deliberately not set: northd already derives it from the CIDR,
+	// and setting it here put the option in the offer twice.
 	if len(spec.DNSServers) > 0 {
+		// Only the first server. Joining several with a space produced
+		// "dns_server = 1.1.1.1 8.8.8.8" in northd's put_dhcp_opts action, which
+		// is not valid OVS action syntax — the flow is then never installed and
+		// no guest receives a DHCP response at all. A single address is
+		// unambiguous in every version of that rendering.
 		options["dns_server"] = spec.DNSServers[0]
-		for _, extra := range spec.DNSServers[1:] {
-			options["dns_server"] = options["dns_server"] + " " + extra
-		}
 	}
 	return options, nil
 }

@@ -32,14 +32,18 @@ func TestFloatingIPToNAT(t *testing.T) {
 	f := FloatingIP{ExternalIP: "54.38.119.252", InternalIP: "10.0.0.10", MAC: "02:fc:00:00:00:01", Router: "lr-alpha"}
 	n := f.toNAT("vm-1")
 
-	if n.Type != NATTypeDNAT {
-		t.Errorf("type = %q, want dnat", n.Type)
+	// Both directions, or the guest can be reached but never reply.
+	if n.Type != NATTypeDNATAndSNAT {
+		t.Errorf("type = %q, want dnat_and_snat", n.Type)
 	}
 	if n.ExternalIP != "54.38.119.252" || n.LogicalIP != "10.0.0.10" {
 		t.Errorf("addresses = %q -> %q", n.ExternalIP, n.LogicalIP)
 	}
-	if n.ExternalMAC == nil || *n.ExternalMAC != "02:fc:00:00:00:01" {
-		t.Errorf("external_mac = %v, want the VM MAC so OVN answers ARP", n.ExternalMAC)
+	// external_mac selects distributed NAT, which on a router with no gateway
+	// chassis yields no translation flows. The gateway router answers ARP with
+	// its own external port MAC, so the field must stay unset.
+	if n.ExternalMAC != nil {
+		t.Errorf("external_mac = %v, want nil so the gateway router answers ARP itself", *n.ExternalMAC)
 	}
 	if n.ExternalIDs["vmlet-vm"] != "vm-1" || n.ExternalIDs["vmlet-managed"] != "true" {
 		t.Errorf("external_ids = %v", n.ExternalIDs)
@@ -94,8 +98,8 @@ func TestReconcileNAT_AttachDetach(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("NAT rows = %d, want 1", len(rows))
 	}
-	if rows[0].Type != NATTypeDNAT {
-		t.Errorf("type = %q, want dnat", rows[0].Type)
+	if rows[0].Type != NATTypeDNATAndSNAT {
+		t.Errorf("type = %q, want dnat_and_snat", rows[0].Type)
 	}
 
 	// The router must reference the new row (a rule that is not installed on
@@ -188,17 +192,17 @@ func TestReconcileNAT_MultipleAddonsAndSNAT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListNATs: %v", err)
 	}
-	dnat, snat := 0, 0
+	floatingRows, snat := 0, 0
 	for _, row := range rows {
 		switch row.Type {
-		case NATTypeDNAT:
-			dnat++
+		case NATTypeDNATAndSNAT:
+			floatingRows++
 		case NATTypeSNAT:
 			snat++
 		}
 	}
-	if dnat != 2 || snat != 1 {
-		t.Fatalf("dnat = %d, snat = %d, want 2 and 1", dnat, snat)
+	if floatingRows != 2 || snat != 1 {
+		t.Fatalf("floating IPs = %d, snat = %d, want 2 and 1", floatingRows, snat)
 	}
 
 	// Removing one floating IP leaves the other rows and the SNAT intact.

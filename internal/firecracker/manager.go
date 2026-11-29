@@ -707,6 +707,9 @@ func (m *Manager) CreateMicroVM(ctx context.Context, microvm *models.MicroVMInst
 		Password:   password,   // from prepareVMImageWithSize
 		DNSServers: []string{"8.8.8.8", "8.8.4.4"},
 		MACAddress: microvm.Network.MACAddress, // Pass MAC for interface matching
+		// On the overlay the logical DHCP server supplies the address and the
+		// gateway; a static config would name the host's NAT gateway instead.
+		UseDHCP: microvm.Network.AssignmentMethod == models.NetworkModeOVN,
 	}
 
 	// Set static IP and IPv6 for non-DHCP modes
@@ -3406,6 +3409,7 @@ func (m *Manager) generateCloudInitISO(microvm *models.MicroVMInstance, staticIP
 		Gateway:    "192.168.100.1",
 		DNSServers: []string{"8.8.8.8", "8.8.4.4"},
 		MACAddress: microvm.Network.MACAddress, // Pass MAC for interface matching
+		UseDHCP:    microvm.Network.AssignmentMethod == models.NetworkModeOVN,
 	}
 
 	// Add IPv6 configuration if available

@@ -140,6 +140,12 @@ type Config struct {
 	// IPv4 NAT for IPv6-only VMs (dual-stack via NAT)
 	IPv4NATAddress string // Private IPv4 address (e.g., 10.100.0.X) for NAT access
 	IPv4NATGateway string // NAT gateway (e.g., 10.100.0.1)
+	// UseDHCP leaves addressing to the network's own DHCP server. It is required
+	// on the OVN overlay: the subnet's gateway is the logical router port, and
+	// writing the host's NAT gateway here (the previous behaviour) left guests
+	// with a connected subnet and no usable default route, so nothing outside
+	// the segment — including their own floating IP — ever worked.
+	UseDHCP bool
 	// Distro hint to render correct network-config (e.g., "ubuntu", "debian", "alpine")
 	Distro string
 	// InstanceIDNonce, when set, is appended to the meta-data instance-id so
@@ -353,8 +359,13 @@ func SeedRootfsWithNoCloud(config *Config, rootfsPath string) error {
 	_ = exec.Command("sudo", "mkdir", "-p", filepath.Join(mountDir, "etc", "systemd", "system")).Run()
 	_ = exec.Command("sudo", "ln", "-sf", "/dev/null", filepath.Join(mountDir, "etc", "systemd", "system", "systemd-resolved.service")).Run()
 
-	// Determine if we have static IP configuration
-	hasStaticIPv4 := config.StaticIP != "" && config.StaticIP != "0.0.0.0"
+	// Determine if we have static IP configuration. UseDHCP overrides an
+	// allocated address: on the overlay the address is only the *reservation*,
+	// and the guest must still learn it — and, critically, the gateway — from
+	// the network's DHCP server. Writing it statically with the host's NAT
+	// gateway left the guest with an off-subnet gateway that networkd rejects,
+	// so it had no default route at all.
+	hasStaticIPv4 := config.StaticIP != "" && config.StaticIP != "0.0.0.0" && !config.UseDHCP
 	hasStaticIPv6 := strings.TrimSpace(config.StaticIPv6) != ""
 
 	// Create distro-appropriate network configuration to ensure eth0 is up early
@@ -1099,7 +1110,7 @@ func generateUserData(config *Config) string {
 
 	// For Ubuntu with static IP (especially IPv6), explicitly apply netplan config
 	// Cloud-init may write the config but not apply it due to bringup=False
-	hasStaticIPv4 := strings.TrimSpace(config.StaticIP) != "" && config.StaticIP != "0.0.0.0"
+	hasStaticIPv4 := strings.TrimSpace(config.StaticIP) != "" && config.StaticIP != "0.0.0.0" && !config.UseDHCP
 	hasStaticIPv6 := strings.TrimSpace(config.StaticIPv6) != ""
 	distro := strings.ToLower(strings.TrimSpace(config.Distro))
 
@@ -1215,6 +1226,25 @@ func generateUserData(config *Config) string {
 // generateNetworkConfig creates the network-config for static IP or DHCP
 func generateNetworkConfig(config *Config) string {
 	var sb strings.Builder
+
+	// On the overlay the DHCP server owns both the address and the gateway, so
+	// ask for them rather than asserting a static address with a gateway that
+	// does not exist on this segment.
+	if config.UseDHCP {
+		sb.WriteString("version: 2\n")
+		sb.WriteString("ethernets:\n")
+		sb.WriteString("  eth0:\n")
+		if config.MACAddress != "" {
+			sb.WriteString("    match:\n")
+			sb.WriteString(fmt.Sprintf("      macaddress: %s\n", config.MACAddress))
+		}
+		sb.WriteString("    dhcp4: true\n")
+		sb.WriteString("    dhcp4-overrides:\n")
+		sb.WriteString("      use-dns: true\n")
+		sb.WriteString("      use-routes: true\n")
+		sb.WriteString("    set-name: eth0\n")
+		return sb.String()
+	}
 
 	hasIPv4 := config.StaticIP != "" && config.StaticIP != "0.0.0.0"
 	hasIPv6 := strings.TrimSpace(config.StaticIPv6) != ""

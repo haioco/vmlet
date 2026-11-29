@@ -127,6 +127,9 @@ func TopologyFromNetworks(networks []NetworkDefinition) Topology {
 		lrpName := GatewayRouterPortName(net.Name)
 		lrpAddress := gatewayAddress(net.GatewayIP)
 
+		// The gateway switch is the network's *external* side: it carries the
+		// provider uplink and the NAT/floating-IP connections. It must not hold
+		// the subnet's gateway — see the VM switch below.
 		switches = append(switches, LogicalSwitchSpec{
 			Name: gwSwitch,
 			ExternalIDs: map[string]string{
@@ -134,25 +137,35 @@ func TopologyFromNetworks(networks []NetworkDefinition) Topology {
 				"vmlet-network": net.Name,
 				"vmlet-role":    "gateway",
 			},
-			Ports: []LogicalPortSpec{
-				{
-					Name:      lspNameForGatewaySwitch(gwSwitch),
-					Type:      PortTypeRouter,
-					Addresses: []string{GatewayRouterMAC + " " + lrpAddress},
-					Options:   map[string]string{"router-port": lrpName},
-				},
-			},
 		})
 
-		// The VM switch starts empty; TopologyFromVMState fills it with VM
-		// ports. It never carries router ports, which keeps the two roles
-		// (and the two external_id namespaces) separate.
+		// The subnet's default gateway lives on the VM switch, because that is
+		// the segment the VMs and their DHCP reservation are on. Putting it on
+		// the gateway switch (as this used to) leaves the gateway one hop away
+		// from the guests with no L2 path to it, so the subnet can never route.
+		//
+		// A router-typed switch port takes the literal address "router" and
+		// names its peer Logical_Router_Port in options.router-port; both sides
+		// are created here so the reference can never dangle.
 		switches = append(switches, LogicalSwitchSpec{
 			Name: VMSwitchName(net.Name),
 			ExternalIDs: map[string]string{
 				"vmlet-managed": "true",
 				"vmlet-network": net.Name,
 				"vmlet-role":    "vm",
+			},
+			Ports: []LogicalPortSpec{
+				{
+					Name:      lspNameForVMSwitchRouterPort(net.Name),
+					Type:      PortTypeRouter,
+					Addresses: []string{PortAddressRouter},
+					Options:   map[string]string{"router-port": lrpName},
+					ExternalIDs: map[string]string{
+						"vmlet-managed": "true",
+						"vmlet-network": net.Name,
+						"vmlet-role":    "gateway",
+					},
+				},
 			},
 		})
 
@@ -162,16 +175,33 @@ func TopologyFromNetworks(networks []NetworkDefinition) Topology {
 				"vmlet-managed": "true",
 				"vmlet-network": net.Name,
 			},
+			Ports: []LogicalRouterPortSpec{
+				{
+					Name:     lrpName,
+					Networks: []string{lrpAddress},
+					MAC:      GatewayRouterMAC,
+					ExternalIDs: map[string]string{
+						"vmlet-managed": "true",
+						"vmlet-network": net.Name,
+						"vmlet-role":    "gateway",
+					},
+				},
+			},
 		})
 	}
 
 	return Topology{Switches: switches, Routers: routers}
 }
 
-// lspNameForGatewaySwitch is the name of the router-facing port that lives on
-// a network's gateway switch.
-func lspNameForGatewaySwitch(gwSwitch string) string {
-	return gwSwitch + "-lrport"
+// PortAddressRouter is the address OVN requires on a switch port of type
+// "router". The peer router port carries the real address; the switch side
+// only needs to know that the peer is a router.
+const PortAddressRouter = "router"
+
+// lspNameForVMSwitchRouterPort is the name of the switch-side half of a
+// network's gateway, which lives on the VM switch.
+func lspNameForVMSwitchRouterPort(networkName string) string {
+	return sanitize("lsp-" + networkName + "-gw")
 }
 
 // gatewayAddress normalises a configured router-port address into the form

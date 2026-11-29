@@ -187,6 +187,16 @@ register_controller() {
             warn "could not determine a source address; ovn-controller will pick one"
             ok "tunnel endpoint: geneve (address auto-detected)"
         fi
+
+        # A provider bridge is what a VPC's localnet port patches into. Without
+        # the mapping the port is created, never forwards, and the network has
+        # no external connectivity — which is exactly the state a floating IP
+        # then appears to do nothing about.
+        if [[ -n "${VMLET_OVN_PROVIDER_BRIDGE:-}" ]]; then
+            as_root ovs-vsctl set open . external_ids:ovn-bridge-mappings="${VMLET_OVN_PROVIDER_BRIDGE}:${VMLET_OVN_PROVIDER_BRIDGE}"
+            as_root ovs-vsctl --may-exist add-br "$VMLET_OVN_PROVIDER_BRIDGE"
+            ok "provider bridge ${VMLET_OVN_PROVIDER_BRIDGE} mapped for localnet uplinks"
+        fi
     else
         warn "ovs-vsctl not available; cannot register the controller"
     fi

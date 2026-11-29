@@ -2,6 +2,7 @@ package ovn
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -35,14 +36,23 @@ func TestDHCPOptions_DerivedFromSubnet(t *testing.T) {
 		"server_id":  "10.0.0.1",
 		"server_mac": GatewayRouterMAC,
 		"lease_time": "3600",
-		"netmask":    "255.255.255.0",
 		"router":     "10.0.0.1",
-		"dns_server": "8.8.8.8 1.1.1.1",
+		"dns_server": "8.8.8.8",
 	}
 	for k, v := range want {
 		if got[k] != v {
 			t.Errorf("options[%q] = %q, want %q", k, got[k], v)
 		}
+	}
+
+	// northd derives the mask from the CIDR; setting it duplicated the option.
+	if _, present := got["netmask"]; present {
+		t.Error("netmask is set explicitly; northd already derives it from the CIDR")
+	}
+	// A space inside dns_server makes northd's put_dhcp_opts action unparseable,
+	// which costs the guest its DHCP responses entirely.
+	if strings.Contains(got["dns_server"], " ") {
+		t.Errorf("dns_server = %q, must be a single address so the action parses", got["dns_server"])
 	}
 }
 

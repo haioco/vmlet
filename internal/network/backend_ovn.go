@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 
@@ -355,6 +356,61 @@ func (b *OVNBackend) Initialize() error {
 	return b.ValidateNetworkSetup()
 }
 
+// Uplink configuration. Unset means every VPC is isolated: east-west traffic
+// only, and a floating IP has nothing to be attached to.
+const (
+	ProviderBridgeEnvVar = "MICROVM_OVN_PROVIDER_BRIDGE"
+	ExternalCIDREnvVar   = "MICROVM_OVN_EXTERNAL_CIDR"
+	ExternalGatewayVar   = "MICROVM_OVN_EXTERNAL_GATEWAY"
+	GatewayChassisEnvVar = "MICROVM_OVN_GATEWAY_CHASSIS"
+)
+
+// ensureUplinkFor gives one network its external half when the operator has
+// described a provider network. With no provider network configured this is a
+// no-op and the VPC stays isolated, which is the intended default: a VM only
+// gets internet once a floating IP is attached to it.
+func (b *OVNBackend) ensureUplinkFor(ctx context.Context, network string) error {
+	provider := strings.TrimSpace(os.Getenv(ProviderBridgeEnvVar))
+	if provider == "" {
+		return nil
+	}
+	routerIP := strings.TrimSpace(os.Getenv(ExternalCIDREnvVar))
+	gateway := strings.TrimSpace(os.Getenv(ExternalGatewayVar))
+	if routerIP == "" || gateway == "" {
+		return fmt.Errorf("network: %s and %s are both required with %s",
+			ExternalCIDREnvVar, ExternalGatewayVar, ProviderBridgeEnvVar)
+	}
+
+	chassis := strings.TrimSpace(os.Getenv(GatewayChassisEnvVar))
+	if chassis == "" {
+		chassis = localChassisName()
+	}
+	if chassis == "" {
+		return fmt.Errorf("network: cannot determine the gateway chassis; set %s", GatewayChassisEnvVar)
+	}
+
+	return b.withClient(func(c *ovn.Client) error {
+		return c.EnsureUplink(ctx, ovn.UplinkSpec{
+			Network:        network,
+			ProviderBridge: provider,
+			RouterIP:       routerIP,
+			GatewayIP:      gateway,
+			Chassis:        chassis,
+		})
+	})
+}
+
+// localChassisName reads this host's OVN chassis name, which is its OVS
+// system-id. Every node in a cluster has a different one, so the gateway
+// chassis is never hardcoded.
+func localChassisName() string {
+	out, err := exec.Command("ovs-vsctl", "get", "open", ".", "external_ids:system-id").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.Trim(strings.TrimSpace(string(out)), `"`)
+}
+
 // reconcileTopology brings this host's network to its desired logical state.
 // It is safe to call repeatedly, which is what makes a controller restart (or a
 // second vmlet on the same network) converge instead of duplicating.
@@ -387,10 +443,25 @@ func (b *OVNBackend) reconcileTopology(ctx context.Context) error {
 
 	topology := ovn.TopologyFromNetworks(defs)
 	topology.Prune = ovn.PruneEnabled()
-	return b.withClient(func(c *ovn.Client) error {
+	if err := b.withClient(func(c *ovn.Client) error {
 		_, err := c.ReconcileTopology(ctx, topology)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+
+	// The uplink follows the topology, not the startup sequence: a VPC created
+	// through the API is only in this list once something reconciles it, so
+	// ensuring it from Initialize alone leaves those networks isolated.
+	for _, n := range defs {
+		if n.Name == "" {
+			continue
+		}
+		if err := b.ensureUplinkFor(ctx, n.Name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *OVNBackend) dnsServers() []string {
@@ -844,9 +915,75 @@ func (b *OVNBackend) AttachFloatingIP(vmID, externalIP string) error {
 	b.mu.Unlock()
 
 	return b.withClient(func(c *ovn.Client) error {
+		// A floating IP on an isolated network is not an error OVN reports: the
+		// row is accepted, and nothing is translated. Refuse instead, so the
+		// caller learns that a provider network is needed rather than finding
+		// out from a guest that still cannot be reached.
+		if err := requireUplink(ctx, c, b.vmNetworkName(vmID)); err != nil {
+			return err
+		}
 		_, err := c.ReconcileNAT(ctx, b.floatingSpecs(""), nil)
 		return err
 	})
+}
+
+// vmNetworkName resolves the network a VM was allocated on, defaulting to this
+// host's own network when the allocation predates the cache.
+func (b *OVNBackend) vmNetworkName(vmID string) string {
+	b.mu.RLock()
+	id := b.vmNetwork[vmID]
+	var name string
+	if id != "" {
+		name = b.networkDef(id).Name
+	}
+	b.mu.RUnlock()
+	if name != "" {
+		return name
+	}
+
+	// The cache is empty after a restart, but the VM's logical port records its
+	// network. Reading it here is what keeps a floating IP on the right router:
+	// defaulting to this host's network attached the rule to a router with no
+	// path to the VM.
+	found := ""
+	_ = b.withClient(func(c *ovn.Client) error {
+		ports, err := c.ListSwitchPorts(context.Background())
+		if err != nil {
+			return err
+		}
+		want := ovn.LogicalPortName(vmID)
+		for _, p := range ports {
+			if p.Name == want {
+				found = p.ExternalIDs["vmlet-network"]
+			}
+		}
+		return nil
+	})
+	if found != "" {
+		return found
+	}
+	return b.networkName()
+}
+
+// requireUplink fails when the network has no gateway chassis, which is the
+// condition for OVN to program NAT at all.
+func requireUplink(ctx context.Context, c *ovn.Client, network string) error {
+	routers, err := c.ListRouters(ctx)
+	if err != nil {
+		return err
+	}
+	want := ovn.GatewayRouterName(network)
+	for i := range routers {
+		if routers[i].Name != want {
+			continue
+		}
+		if routers[i].Options["chassis"] == "" {
+			return fmt.Errorf("network: %q is isolated; a floating IP needs a provider network (set %s, %s and %s)",
+				network, ProviderBridgeEnvVar, ExternalCIDREnvVar, ExternalGatewayVar)
+		}
+		return nil
+	}
+	return fmt.Errorf("network: logical router %q does not exist", want)
 }
 
 // DetachFloatingIP withdraws a public address from a VM. Idempotent: detaching
@@ -885,13 +1022,32 @@ func (b *OVNBackend) DetachFloatingIP(vmID, externalIP string) error {
 	})
 }
 
-// ListFloatingIPs returns the public addresses mapped onto a VM.
+// ListFloatingIPs returns the public addresses mapped onto a VM. The Northbound
+// database is the source of truth: the in-process cache is empty after a
+// restart, and a list that answered from it would report a VM with a working
+// public address as having none.
 func (b *OVNBackend) ListFloatingIPs(vmID string) map[string]string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	out := make(map[string]string, len(b.vmFloating[vmID]))
-	for pub, priv := range b.vmFloating[vmID] {
-		out[pub] = priv
+	out := map[string]string{}
+	ctx := context.Background()
+	if err := b.withClient(func(c *ovn.Client) error {
+		rows, err := c.ListNATs(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.Type == ovn.NATTypeDNATAndSNAT && row.ExternalIDs["vmlet-vm"] == vmID {
+				out[row.ExternalIP] = row.LogicalIP
+			}
+		}
+		return nil
+	}); err != nil {
+		// The database is unreachable; the cache still knows what this process
+		// attached, which is better than reporting nothing.
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		for pub, priv := range b.vmFloating[vmID] {
+			out[pub] = priv
+		}
 	}
 	return out
 }
@@ -909,7 +1065,11 @@ func (b *OVNBackend) vmEndpoint(ctx context.Context, vmID string) (string, strin
 		return ip, mac, nil
 	}
 	if port == "" {
-		return "", "", fmt.Errorf("network: vm %s has no OVN port; allocate it first", vmID)
+		// The logical port name is derived from the VM id, so it is recoverable
+		// after a restart. Requiring the in-memory cache instead (as this did)
+		// meant no VM could be given a floating IP once the service restarted,
+		// even though its port was still in the database.
+		port = ovn.LogicalPortName(vmID)
 	}
 
 	if err := b.withClient(func(c *ovn.Client) error {
@@ -921,18 +1081,16 @@ func (b *OVNBackend) vmEndpoint(ctx context.Context, vmID string) (string, strin
 			if p.Name != port {
 				continue
 			}
-			pub, priv := "", ""
+			// A logical port carries "mac ip" as a single string.
 			if len(p.Addresses) > 0 {
 				parts := strings.SplitN(p.Addresses[0], " ", 2)
-				if len(parts) > 0 && parts[0] != "" {
+				if parts[0] != "" {
 					mac = parts[0]
 				}
 				if len(parts) == 2 {
-					priv = strings.TrimSpace(parts[1])
+					ip = strings.TrimSpace(parts[1])
 				}
-				ip = priv
 			}
-			_ = pub
 			return nil
 		}
 		return fmt.Errorf("network: logical port %s not found", port)
@@ -970,27 +1128,41 @@ func (b *OVNBackend) vmEndpoint(ctx context.Context, vmID string) (string, strin
 // remain rather than flush the router, or every other VM's public address goes
 // with it.
 func (b *OVNBackend) floatingSpecs(skipVMID string) []ovn.FloatingIP {
+	// Snapshot under the lock, then resolve each VM's network outside it:
+	// resolving a network that is not cached reads the Northbound DB, and doing
+	// that with the lock held would block every other allocation.
+	type entry struct {
+		mac   string
+		addrs map[string]string
+	}
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	router := ovn.GatewayRouterName(b.networkName())
-	var out []ovn.FloatingIP
+	entries := map[string]entry{}
 	for vmID, addrs := range b.vmFloating {
 		if vmID == skipVMID {
 			continue
 		}
-		mac := b.vmMACs[vmID]
-		if mac == "" {
+		if b.vmMACs[vmID] == "" {
 			continue
 		}
-		for pub, priv := range addrs {
+		entries[vmID] = entry{mac: b.vmMACs[vmID], addrs: addrs}
+	}
+	b.mu.RUnlock()
+
+	var out []ovn.FloatingIP
+	for vmID, e := range entries {
+		// Each VM's public addresses belong on *its* network's router. Using the
+		// default network's router for all of them (as this did) attached the
+		// rule to a router with no path to the VM, so it never took effect.
+		router := ovn.GatewayRouterName(b.vmNetworkName(vmID))
+		for pub, priv := range e.addrs {
 			if pub == "" || priv == "" {
 				continue
 			}
 			out = append(out, ovn.FloatingIP{
+				VMID:       vmID,
 				ExternalIP: pub,
 				InternalIP: priv,
-				MAC:        mac,
+				MAC:        e.mac,
 				Router:     router,
 			})
 		}
@@ -1007,7 +1179,7 @@ func (b *OVNBackend) floatingInDB(ctx context.Context, vmID, externalIP string) 
 			return err
 		}
 		for _, row := range rows {
-			if row.Type == ovn.NATTypeDNAT &&
+			if row.Type == ovn.NATTypeDNATAndSNAT &&
 				row.ExternalIP == externalIP &&
 				row.ExternalIDs["vmlet-vm"] == vmID {
 				found = true

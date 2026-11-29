@@ -82,6 +82,9 @@ func TestTopologyFromNetworks_IsolatesNetworks(t *testing.T) {
 	}
 }
 
+// The gateway must sit on the VM switch: that is the segment the guests and
+// their DHCP reservation live on, so a gateway anywhere else is unreachable at
+// L2. The gateway switch is the external side and carries the provider uplink.
 func TestTopologyFromNetworks_RouterPortsPerNetwork(t *testing.T) {
 	topology := TopologyFromNetworks([]NetworkDefinition{
 		{Name: "alpha", CIDR: "10.0.1.0/24", GatewayIP: "10.0.1.1"},
@@ -89,22 +92,68 @@ func TestTopologyFromNetworks_RouterPortsPerNetwork(t *testing.T) {
 
 	found := false
 	for _, sw := range topology.Switches {
-		if sw.Name != GatewaySwitchName("alpha") {
-			continue
-		}
 		for _, port := range sw.Ports {
 			if port.Type != PortTypeRouter {
-				t.Errorf("gateway switch port %q has type %q, want %q", port.Name, port.Type, PortTypeRouter)
+				continue
+			}
+			if sw.Name != VMSwitchName("alpha") {
+				t.Errorf("router-typed port %q is on %q, want the VM switch %q",
+					port.Name, sw.Name, VMSwitchName("alpha"))
+				continue
 			}
 			if port.Options["router-port"] != GatewayRouterPortName("alpha") {
 				t.Errorf("port %q targets router port %q, want %q",
 					port.Name, port.Options["router-port"], GatewayRouterPortName("alpha"))
 			}
+			if len(port.Addresses) != 1 || port.Addresses[0] != PortAddressRouter {
+				t.Errorf("router-typed port addresses = %v, want [%q]", port.Addresses, PortAddressRouter)
+			}
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("no router-typed port on the gateway switch")
+		t.Fatal("no router-typed port on the VM switch")
+	}
+}
+
+// A switch port of type "router" names its peer by name, so the peer row has to
+// exist in the same desired topology or the reference dangles and the port never
+// binds. This is the property the old topology violated.
+func TestTopologyFromNetworks_GatewayReferenceIsNotDangling(t *testing.T) {
+	topology := TopologyFromNetworks([]NetworkDefinition{
+		{Name: "alpha", CIDR: "10.0.1.0/24", GatewayIP: "10.0.1.1"},
+	})
+
+	lrps := map[string]LogicalRouterPortSpec{}
+	for _, router := range topology.Routers {
+		for _, port := range router.Ports {
+			lrps[port.Name] = port
+		}
+	}
+
+	checked := 0
+	for _, sw := range topology.Switches {
+		for _, port := range sw.Ports {
+			if port.Type != PortTypeRouter {
+				continue
+			}
+			peer, ok := lrps[port.Options["router-port"]]
+			if !ok {
+				t.Errorf("port %q references router port %q, which no router in the topology carries",
+					port.Name, port.Options["router-port"])
+				continue
+			}
+			if len(peer.Networks) != 1 || peer.Networks[0] != "10.0.1.1/24" {
+				t.Errorf("router port networks = %v, want [10.0.1.1/24]", peer.Networks)
+			}
+			if peer.MAC != GatewayRouterMAC {
+				t.Errorf("router port MAC = %q, want %q", peer.MAC, GatewayRouterMAC)
+			}
+			checked++
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no router-typed ports to check")
 	}
 }
 
@@ -147,13 +196,18 @@ func TestTopologyFromVMState_PlacesVMsOnTheirNetwork(t *testing.T) {
 		byName[sw.Name] = sw
 	}
 
+	// The switch carries the subnet's gateway as well as the VM's port.
 	alphaPorts := byName[VMSwitchName("alpha")].Ports
-	if len(alphaPorts) != 1 {
-		t.Fatalf("alpha switch ports = %d, want 1", len(alphaPorts))
+	if len(alphaPorts) != 2 {
+		t.Fatalf("alpha switch ports = %d, want 2 (gateway + VM)", len(alphaPorts))
 	}
-	if alphaPorts[0].Name != "fc-port-vm-a" {
-		t.Errorf("port name = %q, want fc-port-vm-a", alphaPorts[0].Name)
+	vmPort := alphaPorts[0]
+	for _, port := range alphaPorts {
+		if port.Name == "fc-port-vm-a" {
+			vmPort = port
+		}
 	}
+	alphaPorts = []LogicalPortSpec{vmPort}
 	if len(alphaPorts[0].Addresses) != 1 || alphaPorts[0].Addresses[0] != "02:fc:00:00:00:01 10.0.1.10" {
 		t.Errorf("addresses = %v, want [02:fc:00:00:00:01 10.0.1.10]", alphaPorts[0].Addresses)
 	}
@@ -162,7 +216,13 @@ func TestTopologyFromVMState_PlacesVMsOnTheirNetwork(t *testing.T) {
 	}
 
 	betaPorts := byName[VMSwitchName("beta")].Ports
-	if len(betaPorts) != 1 || betaPorts[0].ExternalIDs["vmlet-vm"] != "vm-b" {
+	betaVMFound := false
+	for _, port := range betaPorts {
+		if port.ExternalIDs["vmlet-vm"] == "vm-b" {
+			betaVMFound = true
+		}
+	}
+	if !betaVMFound {
 		t.Fatalf("beta ports = %+v, want the vm-b port", betaPorts)
 	}
 

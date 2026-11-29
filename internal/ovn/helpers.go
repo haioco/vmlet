@@ -75,6 +75,21 @@ func mapsEqual(a, b map[string]string) bool {
 	return true
 }
 
+// stringSlicesEqual compares two ordered string sets, treating nil and empty as
+// the same value. Order matters: a router port's networks are an address list,
+// not a set, and re-ordering them changes which address OVN prefers.
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func containsString(list []string, s string) bool {
 	for _, item := range list {
 		if item == s {

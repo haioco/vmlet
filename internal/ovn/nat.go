@@ -25,11 +25,20 @@ type NAT struct {
 const (
 	NATTypeDNAT = "dnat"
 	NATTypeSNAT = "snat"
+	// NATTypeDNATAndSNAT is a floating IP: one row translating in both
+	// directions. A dnat-only row only delivers inbound packets — the VM's own
+	// replies leave with its private address and die at the next hop, which is
+	// why "attach a floating IP" used to change nothing the guest could see.
+	NATTypeDNATAndSNAT = "dnat_and_snat"
 )
 
 // FloatingIP is one addon entry: a public IPv4 mapped onto a VM's private
 // address. This is what the /vms/{id}/ipv4 endpoints add and detach.
 type FloatingIP struct {
+	// VMID is the vmlet VM the address belongs to. It is recorded in the row's
+	// external_ids so list and detach can find a VM's addresses in the
+	// database after a restart, when the in-process cache is empty.
+	VMID string
 	// ExternalIP is the public address being mapped in ("external_ip").
 	ExternalIP string
 	// InternalIP is the VM's address on its logical network ("logical_ip").
@@ -50,20 +59,22 @@ func natExternalIDs(vmID, externalIP string) map[string]string {
 	}
 }
 
-// toNAT renders the floating IP as a DNAT row. SNAT is installed separately by
-// EnsureSNAT, which is one rule for the whole external range.
+// toNAT renders the floating IP as a dnat_and_snat row, so the VM can both be
+// reached on the public address and originate traffic from it.
+//
+// external_mac is deliberately left unset. It selects OVN's *distributed* NAT,
+// which needs logical_port and a chassis-resident port and, on a router with no
+// gateway chassis, produces no translation flows at all — northd installs the
+// ARP responder and nothing else. On a gateway router (options:chassis) the
+// router answers ARP for the public address with its own external port MAC,
+// which is the configuration verified live on this host.
 func (f FloatingIP) toNAT(vmID string) *NAT {
-	n := &NAT{
+	return &NAT{
 		ExternalIDs: natExternalIDs(vmID, f.ExternalIP),
 		ExternalIP:  f.ExternalIP,
 		LogicalIP:   f.InternalIP,
-		Type:        NATTypeDNAT,
+		Type:        NATTypeDNATAndSNAT,
 	}
-	if f.MAC != "" {
-		mac := f.MAC
-		n.ExternalMAC = &mac
-	}
-	return n
 }
 
 // SNATRule is the masquerade entry letting a VM reach the internet without a
@@ -117,7 +128,7 @@ func (c *Client) ReconcileNAT(ctx context.Context, floating []FloatingIP, snats 
 			return nil, fmt.Errorf("ovn: logical router %q does not exist", f.Router)
 		}
 
-		key := natKey(NATTypeDNAT, f.ExternalIP, f.InternalIP, "")
+		key := natKey(NATTypeDNATAndSNAT, f.ExternalIP, f.InternalIP, "")
 		if _, exists := currentByKey[key]; !exists {
 			row := f.toNAT(vmIDFor(f))
 			named := namedRef("nat", key)
@@ -138,19 +149,9 @@ func (c *Client) ReconcileNAT(ctx context.Context, floating []FloatingIP, snats 
 			continue
 		}
 
-		// Drift: only the port binding can change for an existing key.
-		existing := currentByKey[key]
-		if existing.ExternalMAC != nil && *existing.ExternalMAC == f.MAC {
-			continue
-		}
-		updated := f.toNAT(vmIDFor(f))
-		updated.UUID = existing.UUID
-		updateOps, err := c.api.Where(&existing).Update(updated, &updated.ExternalMAC)
-		if err != nil {
-			return nil, fmt.Errorf("ovn: cannot build update op for NAT %s: %w", f.ExternalIP, err)
-		}
-		ops = append(ops, updateOps...)
-		result.Updated++
+		// Nothing about an existing floating IP can drift: the row is fully
+		// described by its key, so an existing entry is already correct.
+		continue
 	}
 
 	for _, s := range snats {
@@ -185,7 +186,7 @@ func (c *Client) ReconcileNAT(ctx context.Context, floating []FloatingIP, snats 
 	// Rows no longer desired: detach from the router, then delete.
 	desired := map[string]bool{}
 	for _, f := range floating {
-		desired[natKey(NATTypeDNAT, f.ExternalIP, f.InternalIP, "")] = true
+		desired[natKey(NATTypeDNATAndSNAT, f.ExternalIP, f.InternalIP, "")] = true
 	}
 	for _, s := range snats {
 		desired[natKey(NATTypeSNAT, s.ExternalIP, s.LogicalIP, "")] = true
@@ -256,7 +257,7 @@ func indexNATs(rows []NAT) map[string]*NAT {
 // vmIDFor derives the VM tag for a floating IP from the router it hangs off,
 // until the caller passes the VM id explicitly.
 func vmIDFor(f FloatingIP) string {
-	return f.Router
+	return f.VMID
 }
 
 // mutateRouterRef inserts or deletes a NAT row reference in a router's nat set.
@@ -319,9 +320,9 @@ func (c *Client) EnsurePortForward(ctx context.Context, spec PortForwardSpec) er
 
 	row := &NAT{
 		ExternalIDs: map[string]string{
-			"vmlet-managed":  "true",
-			"vmlet-vm":       spec.VMID,
-			"vmlet-portfwd":  fmt.Sprintf("%d->%d", spec.ExternalPort, spec.InternalPort),
+			"vmlet-managed": "true",
+			"vmlet-vm":      spec.VMID,
+			"vmlet-portfwd": fmt.Sprintf("%d->%d", spec.ExternalPort, spec.InternalPort),
 		},
 		ExternalIP: extIP,
 		LogicalIP:  intIP,
