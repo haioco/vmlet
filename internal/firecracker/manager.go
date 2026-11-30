@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -122,8 +123,14 @@ type Manager struct {
 
 	// consoleFIFOs holds open O_RDWR file descriptors for each VM's console.in
 	// named pipe. Keeping a read+write fd open prevents systemd from blocking
-	// when it opens the FIFO with O_RDONLY as the VM's stdin.
+	// when it opens the FIFO with O_RDONLY as the VM's stdin, and keeps the pipe
+	// from ever reporting EOF while the guest runs. The same fd is the write
+	// side for console input, so a caller cannot accidentally close the last
+	// writer and wedge the guest's stdin.
 	consoleFIFOs sync.Map // map[vmID string]*os.File
+	// consoleMu serialises writes per VM so two concurrent callers cannot
+	// interleave their bytes inside one command.
+	consoleMu sync.Map // map[vmID string]*sync.Mutex
 }
 
 // Config holds configuration for the firecracker manager
@@ -1524,9 +1531,10 @@ func (m *Manager) startFirecracker(ctx context.Context, microvmID, configPath, s
 	}
 
 	// Open the FIFO O_RDWR (keeper fd) to prevent systemd from blocking
-	if fifoFd, openErr := os.OpenFile(consoleFifoPath, os.O_RDWR, 0); openErr == nil {
-		// Store it so we can close it when the VM stops
-		m.consoleFIFOs.Store(microvmID, fifoFd)
+	if fifoFd, openErr := m.openConsoleWriter(microvmID); openErr == nil {
+		// Anything left from before this start (a command typed while the guest
+		// was down) must not execute on the new boot.
+		drainConsoleFIFO(fifoFd)
 		fmt.Printf("✅ Opened console FIFO O_RDWR (keeper fd)\n")
 	} else {
 		fmt.Printf("⚠️  Could not open console FIFO O_RDWR: %v\n", openErr)
@@ -2568,89 +2576,144 @@ func (m *Manager) GetConsoleFIFOPath(vmID string) string {
 	return filepath.Join(m.workDir, "microvms", vmID, "console.in")
 }
 
+// normalizeConsoleInput makes text safe to send to a serial tty.
+//
+// The guest's tty treats CR as Enter (ICRNL maps it to NL) but does nothing
+// with a bare LF, so a caller sending "ls\n" would see the command typed and
+// never executed. Normalise every line ending to a single CR. This is what
+// makes `{"data":"ip addr\n"}` behave the way a person expects.
+func normalizeConsoleInput(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\r")
+	s = strings.ReplaceAll(s, "\n", "\r")
+	return s
+}
+
+// WriteConsole sends data to a running VM's serial console.
+//
+// It writes through the long-lived O_RDWR keeper fd rather than opening and
+// closing a writer per call: a short-lived writer that is the only one would
+// leave the FIFO momentarily without writers, which Firecracker reports as EOF
+// on stdin. The fd is re-opened lazily if it is gone (vmlet restarted while the
+// VM kept running).
+func (m *Manager) WriteConsole(vmID, data string) (int, error) {
+	if data == "" {
+		return 0, nil
+	}
+	data = normalizeConsoleInput(data)
+
+	mu := m.consoleMutex(vmID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	f, cached := m.cachedConsoleWriter(vmID)
+	if !cached {
+		// No keeper fd: either vmlet restarted or the VM was never started by
+		// this process. Only open one for a running guest — writing into a
+		// stopped guest's pipe would buffer the command and replay it on the
+		// next boot.
+		if !m.IsVMProcessRunning(vmID) {
+			return 0, fmt.Errorf("VM %s is not running", vmID)
+		}
+		var err error
+		f, err = m.openConsoleWriter(vmID)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	n, err := f.WriteString(data)
+	if err != nil && (errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed)) {
+		// The keeper fd is stale (the unit was restarted underneath us).
+		// Drop it and retry once with a fresh fd.
+		m.consoleFIFOs.Delete(vmID)
+		f, reopenErr := m.openConsoleWriter(vmID)
+		if reopenErr != nil {
+			return n, reopenErr
+		}
+		n, err = f.WriteString(data)
+	}
+	if err != nil {
+		return n, fmt.Errorf("write console: %w", err)
+	}
+	return n, nil
+}
+
+// cachedConsoleWriter returns the keeper fd for vmID if this process holds one.
+func (m *Manager) cachedConsoleWriter(vmID string) (*os.File, bool) {
+	if v, ok := m.consoleFIFOs.Load(vmID); ok {
+		if f, ok := v.(*os.File); ok {
+			return f, true
+		}
+	}
+	return nil, false
+}
+
+// openConsoleWriter opens (or re-opens) the keeper fd for vmID.
+func (m *Manager) openConsoleWriter(vmID string) (*os.File, error) {
+	path := m.GetConsoleFIFOPath(vmID)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("console for VM %s: %w", vmID, err)
+	}
+	if fi.Mode()&os.ModeNamedPipe == 0 {
+		return nil, fmt.Errorf("console for VM %s: %s is not a FIFO", vmID, path)
+	}
+
+	// O_RDWR on a FIFO never blocks: the same fd counts as both reader and
+	// writer, so this succeeds even before the unit opens its stdin.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open console FIFO for VM %s: %w", vmID, err)
+	}
+	m.consoleFIFOs.Store(vmID, f)
+	return f, nil
+}
+
+// drainConsoleFIFO discards anything sitting in the pipe. Called at VM start so
+// a command typed while the guest was down cannot execute on the next boot.
+func drainConsoleFIFO(f *os.File) {
+	// A FIFO is pollable, so a zero deadline makes the read return immediately
+	// with os.ErrDeadlineExceeded once the buffer is empty. If deadlines are not
+	// supported on this fd, do nothing rather than block the VM start.
+	if err := f.SetReadDeadline(time.Now()); err != nil {
+		return
+	}
+	defer func() { _ = f.SetReadDeadline(time.Time{}) }()
+	buf := make([]byte, 4096)
+	for {
+		n, err := f.Read(buf)
+		if n == 0 || err != nil {
+			return
+		}
+	}
+}
+
+// consoleMutex returns the per-VM write lock.
+func (m *Manager) consoleMutex(vmID string) *sync.Mutex {
+	if v, ok := m.consoleMu.Load(vmID); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := m.consoleMu.LoadOrStore(vmID, mu)
+	return actual.(*sync.Mutex)
+}
+
 // ReopenConsoleFIFO re-opens an existing console.in FIFO with O_RDWR after a
 // service restart (VMs keep running; we just need to reclaim the keeper fd).
 func (m *Manager) ReopenConsoleFIFO(vmID string) {
-	path := m.GetConsoleFIFOPath(vmID)
-	fi, err := os.Stat(path)
-	if err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
-		return // FIFO does not exist
+	if _, ok := m.cachedConsoleWriter(vmID); ok {
+		return
 	}
-	fd, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
+	if _, err := m.openConsoleWriter(vmID); err != nil {
 		fmt.Printf("⚠️  Could not reopen console FIFO for VM %s: %v\n", vmID, err)
 		return
 	}
-	m.consoleFIFOs.Store(vmID, fd)
 	fmt.Printf("✅ Reopened console FIFO for running VM %s\n", vmID)
 }
 
 // GetConsoleLogPath returns the path to the console log file for a VM
 func (m *Manager) GetConsoleLogPath(vmID string) string {
 	return filepath.Join(m.workDir, "microvms", vmID, "console.log")
-}
-
-// extractConsoleOutput extracts VM console output from firecracker logs
-func (m *Manager) extractConsoleOutput(vmID string) error {
-	firecrackerLogPath := filepath.Join(m.workDir, "microvms", vmID, "firecracker.log")
-	consoleLogPath := m.GetConsoleLogPath(vmID)
-
-	// Read firecracker log
-	firecrackerLog, err := os.ReadFile(firecrackerLogPath)
-	if err != nil {
-		return fmt.Errorf("failed to read firecracker log: %w", err)
-	}
-
-	// Extract console lines (lines that don't start with timestamp or firecracker prefixes)
-	lines := strings.Split(string(firecrackerLog), "\n")
-	var consoleLines []string
-
-	for _, line := range lines {
-		// Skip empty lines
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-
-		// Skip firecracker internal logs (lines starting with timestamp in brackets)
-		if strings.HasPrefix(strings.TrimSpace(line), "[") && strings.Contains(line, "]") {
-			// Check if it's a kernel/system message vs firecracker log
-			if strings.Contains(line, "MicroVM starting") ||
-				strings.Contains(line, "Network configured") ||
-				strings.Contains(line, "System ready") ||
-				strings.Contains(line, "Available commands") ||
-				strings.Contains(line, "BusyBox") ||
-				strings.Contains(line, "Enter 'help'") ||
-				strings.Contains(line, "can't access tty") ||
-				strings.Contains(line, "Attempting DHCP") ||
-				strings.Contains(line, "DHCP failed") {
-				consoleLines = append(consoleLines, line)
-			}
-			continue
-		}
-
-		// Include lines that look like console output
-		if strings.Contains(line, "MicroVM starting") ||
-			strings.Contains(line, "Network configured") ||
-			strings.Contains(line, "System ready") ||
-			strings.Contains(line, "Available commands") ||
-			strings.Contains(line, "BusyBox") ||
-			strings.Contains(line, "Enter 'help'") ||
-			strings.Contains(line, "can't access tty") ||
-			strings.Contains(line, "Attempting DHCP") ||
-			strings.Contains(line, "DHCP failed") ||
-			strings.HasPrefix(line, "/ #") || // Shell prompt
-			strings.HasPrefix(line, "~ #") { // Shell prompt
-			consoleLines = append(consoleLines, line)
-		}
-	}
-
-	// Write console output to console log file
-	consoleOutput := strings.Join(consoleLines, "\n")
-	if len(consoleLines) > 0 {
-		consoleOutput += "\n"
-	}
-
-	return os.WriteFile(consoleLogPath, []byte(consoleOutput), 0644)
 }
 
 // GetVMProcessInfo returns process information for a VM

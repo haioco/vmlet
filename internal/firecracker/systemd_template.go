@@ -87,4 +87,4 @@ func renderSystemdTemplate(workDir, firecrackerBin string) (string, error) {
 
 // builtinSystemdTemplate is the fallback copy of systemd/firecracker-vm@.service
 // used when the repo's unit file is not alongside the binary.
-const builtinSystemdTemplate = "[Unit]\nDescription=Firecracker VM %i\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=@FIRECRACKER_BIN@ --api-sock /run/microvmsvc/%i.sock --config-file @WORK_DIR@/microvms/%i/config.json\nStandardInput=file:@WORK_DIR@/microvms/%i/console.in\nStandardOutput=journal\nStandardError=journal\nKillMode=process\nTimeoutStopSec=30\nRestart=no\n"
+const builtinSystemdTemplate = "[Unit]\nDescription=Firecracker VM %i\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=/bin/sh -c 'exec 3<>@WORK_DIR@/microvms/%i/console.in; exec @FIRECRACKER_BIN@ --api-sock /run/microvmsvc/%i.sock --config-file @WORK_DIR@/microvms/%i/config.json'\nStandardInput=file:@WORK_DIR@/microvms/%i/console.in\nStandardOutput=append:@WORK_DIR@/microvms/%i/console.log\nStandardError=append:@WORK_DIR@/microvms/%i/console.log\nKillMode=process\nTimeoutStopSec=30\nRestart=no\n"

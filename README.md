@@ -267,6 +267,8 @@ All endpoints are served under the root path. A representative subset:
 | | `GET /vms/{id}/stats` · `/traffic` · `/memory` | Usage accounting |
 | **Console** | `POST /vms/{id}/console/token` | Issue a web-console token |
 | | `GET /console/{token}` · `/console/{token}/ws` | Console page / WebSocket |
+| | `GET /vms/{id}/console` | Read output (`?offset=` for incremental polling) |
+| | `POST /vms/{id}/console/input` | Type into the guest (`{"data":"…"}`) |
 | | `GET /vms/{id}/ssh` | SSH access info |
 | **Snapshots** | `POST /vms/{id}/snapshots` · `GET …` | Create / list snapshots |
 | | `POST /vms/{id}/snapshots/{snap}` | Rollback |

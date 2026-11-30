@@ -1307,6 +1307,7 @@ func main() {
 	router.HandleFunc("/vms/{id}", server.deleteVMHandler).Methods("DELETE")
 	// Console endpoints
 	router.HandleFunc("/vms/{id}/console", server.getConsoleHandler).Methods("GET")
+	router.HandleFunc("/vms/{id}/console/input", server.postConsoleInputHandler).Methods("POST")
 	router.HandleFunc("/vms/{id}/console/logs", server.getConsoleLogsHandler).Methods("GET")
 	// Web console token API (billing panel calls this to get a temporary URL)
 	router.HandleFunc("/vms/{id}/console/token", server.createConsoleTokenHandler).Methods("POST")
@@ -1459,7 +1460,8 @@ func main() {
 		fmt.Printf("   POST /vms/{id}/start        - Start VM\n")
 		fmt.Printf("   POST /vms/{id}/stop         - Stop VM\n")
 		fmt.Printf("   DELETE /vms/{id}            - Delete VM\n")
-		fmt.Printf("   GET  /vms/{id}/console      - Get console access info\n")
+		fmt.Printf("   GET  /vms/{id}/console      - Read console (offset-based)\n")
+		fmt.Printf("   POST /vms/{id}/console/input - Type into the console\n")
 		fmt.Printf("   GET  /vms/{id}/console/logs - Stream console logs\n")
 		fmt.Printf("   GET  /vms/{id}/ssh          - Get SSH access info\n")
 		fmt.Printf("   PUT  /vms/{id}/auto-start   - Set auto-start flag\n")
@@ -3546,7 +3548,83 @@ func detectGuestDistro(mountPoint string) string {
 	return ""
 }
 
-// getConsoleHandler provides console access information for a VM
+// consoleWindow is one slice of a VM's serial console log.
+type consoleWindow struct {
+	Data []byte
+	// Start is the byte offset the returned data begins at.
+	Start int64
+	// Next is the offset to pass to the next poll: Start + len(Data).
+	Next int64
+	// Size is the log's size when it was read.
+	Size int64
+	// Truncated means the caller's offset was past the end of the file (the log
+	// was swept), so the read restarted from 0 instead.
+	Truncated bool
+}
+
+// readConsoleWindow reads console output from path.
+//
+// offset < 0 means "the last tail bytes", which is what a human opening the
+// console wants. A non-negative offset returns only what is new since the
+// previous poll, capped at limit bytes so one response cannot be unbounded.
+func readConsoleWindow(path string, offset, tail, limit int64) (consoleWindow, error) {
+	var w consoleWindow
+
+	f, err := os.Open(path)
+	if err != nil {
+		return w, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return w, err
+	}
+	w.Size = st.Size()
+
+	start := offset
+	switch {
+	case offset < 0:
+		start = w.Size - tail
+		if start < 0 {
+			start = 0
+		}
+	case offset > w.Size:
+		// The file shrank under us (the sweeper truncates in place). Starting
+		// over is the only useful answer; a caller that kept polling the old
+		// offset would otherwise get nothing forever.
+		start = 0
+		w.Truncated = true
+	}
+	if start > w.Size {
+		start = w.Size
+	}
+
+	n := w.Size - start
+	if limit > 0 && n > limit {
+		n = limit
+	}
+	w.Start = start
+	if n <= 0 {
+		w.Next = start
+		return w, nil
+	}
+
+	w.Data = make([]byte, n)
+	if _, err := f.ReadAt(w.Data, start); err != nil && err != io.EOF {
+		return w, err
+	}
+	w.Next = start + int64(len(w.Data))
+	return w, nil
+}
+
+// getConsoleHandler reads a VM's serial console.
+//
+//	GET /vms/{id}/console              → the last 16 KiB (human view)
+//	GET /vms/{id}/console?offset=1234  → everything after byte 1234 (polling)
+//
+// The response carries next_offset, so a poller advances by one integer instead
+// of re-reading the whole boot log on every request.
 func (s *HTTPServer) getConsoleHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	vmID := vars["id"]
@@ -3557,31 +3635,77 @@ func (s *HTTPServer) getConsoleHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if VM is running
-	if vm.Status != models.MicroVMStatusRunning {
-		http.Error(w, "VM is not running", http.StatusBadRequest)
-		return
+	offset := int64(-1)
+	if v := r.URL.Query().Get("offset"); v != "" {
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed < 0 {
+			http.Error(w, "offset must be a non-negative integer", http.StatusBadRequest)
+			return
+		}
+		offset = parsed
+	}
+	tail := int64(16 * 1024)
+	if v := r.URL.Query().Get("tail"); v != "" {
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || parsed <= 0 {
+			http.Error(w, "tail must be a positive integer", http.StatusBadRequest)
+			return
+		}
+		tail = parsed
 	}
 
-	// Get console log path
-	consoleLogPath := s.manager.GetConsoleLogPath(vmID)
-
-	// Check if console log exists
-	if _, err := os.Stat(consoleLogPath); os.IsNotExist(err) {
-		http.Error(w, "Console not available", http.StatusNotFound)
+	win, err := readConsoleWindow(s.manager.GetConsoleLogPath(vmID), offset, tail, 4<<20)
+	if err != nil && !os.IsNotExist(err) {
+		http.Error(w, "Failed to read console log", http.StatusInternalServerError)
 		return
-	}
-
-	// Build console access URLs
-	baseURL := fmt.Sprintf("http://%s", r.Host)
-	consoleInfo := map[string]interface{}{
-		"websocket_url": "", // WebSocket not implemented yet
-		"http_log_url":  fmt.Sprintf("%s/vms/%s/console/logs", baseURL, vmID),
-		"access_token":  "", // No auth yet
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(consoleInfo)
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"vm_id":       vmID,
+		"offset":      win.Start,
+		"next_offset": win.Next,
+		"size":        win.Size,
+		"truncated":   win.Truncated,
+		"data":        string(win.Data),
+		"running":     vm.Status == models.MicroVMStatusRunning,
+	})
+}
+
+// postConsoleInputHandler types into a VM's serial console.
+//
+//	POST /vms/{id}/console/input   {"data":"ip addr\n"}
+//
+// Line endings are normalised to CR, which is what the guest tty treats as
+// Enter; a bare LF would be typed but never executed.
+func (s *HTTPServer) postConsoleInputHandler(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	vmID := vars["id"]
+
+	if _, exists := s.getVM(vmID); !exists {
+		http.Error(w, "VM not found", http.StatusNotFound)
+		return
+	}
+
+	var req struct {
+		Data string `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		http.Error(w, `invalid body: expected {"data":"..."}`, http.StatusBadRequest)
+		return
+	}
+
+	written, err := s.manager.WriteConsole(vmID, req.Data)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"vm_id":   vmID,
+		"written": written,
+	})
 }
 
 // getSSHAccessHandler provides SSH access information for a VM
@@ -4981,12 +5105,10 @@ func (s *HTTPServer) getConsoleLogsHandler(w http.ResponseWriter, r *http.Reques
 		// Stream raw firecracker.log without filtering
 		consoleLogPath = filepath.Join(filepath.Dir(s.manager.GetConsoleLogPath(vmID)), "firecracker.log")
 	} else {
-		// Get filtered console view
+		// The guest serial console is written straight to console.log by the
+		// unit (StandardOutput=append:), so it is authoritative. No extraction
+		// from the Firecracker log is needed or wanted.
 		consoleLogPath = s.manager.GetConsoleLogPath(vmID)
-		// Extract console output from firecracker logs
-		if err := s.extractConsoleOutput(vmID); err != nil {
-			fmt.Printf("Warning: failed to extract console output: %v\n", err)
-		}
 	}
 
 	// Check if console log exists
@@ -5982,40 +6104,6 @@ func contains(slice []string, item string) bool {
 		}
 	}
 	return false
-}
-
-// extractConsoleOutput extracts VM console output from firecracker logs
-func (s *HTTPServer) extractConsoleOutput(vmID string) error {
-	// If systemd redirects Firecracker stdout to console.log and it's non-empty, skip extraction
-	consoleLogPath := s.manager.GetConsoleLogPath(vmID)
-	if info, err := os.Stat(consoleLogPath); err == nil && info.Size() > 0 {
-		return nil
-	}
-
-	// Fallback: extract from firecracker.log in the same VM dir
-	firecrackerLogPath := filepath.Join(filepath.Dir(consoleLogPath), "firecracker.log")
-	firecrackerLog, err := os.ReadFile(firecrackerLogPath)
-	if err != nil {
-		return fmt.Errorf("failed to read firecracker log: %w", err)
-	}
-	lines := strings.Split(string(firecrackerLog), "\n")
-	var consoleLines []string
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		// Include kernel bracketed lines and known markers
-		if strings.HasPrefix(strings.TrimSpace(line), "[") ||
-			strings.Contains(line, "MicroVM starting") ||
-			strings.Contains(line, "System ready") ||
-			strings.Contains(line, "Attempting DHCP") ||
-			strings.Contains(line, "DHCP failed") ||
-			strings.Contains(line, "BusyBox") ||
-			strings.Contains(line, "can't access tty") {
-			consoleLines = append(consoleLines, line)
-		}
-	}
-	return os.WriteFile(consoleLogPath, []byte(strings.Join(consoleLines, "\n")), 0644)
 }
 
 // setAutoStartHandler manages auto-start settings for a VM
@@ -8134,75 +8222,31 @@ func (s *HTTPServer) consoleWebSocketHandler(w http.ResponseWriter, r *http.Requ
 		<-tailDone
 	}()
 
-	var fifoWriter *os.File
-	if hasFifo {
-		// Open FIFO with blocking I/O (no O_NONBLOCK) so writes don't fail with EAGAIN
-		// We need to keep this fd open for the duration of the WebSocket connection
-		if writer, openErr := os.OpenFile(consoleFifoPath, os.O_WRONLY, 0); openErr == nil {
-			fifoWriter = writer
-			log.Printf("✅ Opened console FIFO (blocking) for VM %s", vmID)
-		} else {
-			log.Printf("⚠️  Failed to open console FIFO for VM %s: %v", vmID, openErr)
-		}
-	}
-	defer func() {
-		if fifoWriter != nil {
-			_ = fifoWriter.Close()
-		}
-	}()
-
-	// Read from WebSocket; forward keystrokes to the VM via console.in FIFO.
+	// Read from WebSocket; forward keystrokes through the manager's persistent
+	// console writer. Opening a fresh O_WRONLY fd per connection (as this used
+	// to) meant the FIFO briefly had no writer, which Firecracker reports as EOF
+	// on stdin — after which the guest silently stops reading its console.
+	inputBroken := false
 	for {
 		_, data, wsErr := wsConn.ReadMessage()
 		if wsErr != nil {
 			break
 		}
-		// Debug: Log incoming WebSocket data (only for non-control messages)
-		// Reduce noise by not logging every keystroke
+		// Ignore resize control messages (no PTY on raw serial console).
 		var ctrl struct {
 			Type string `json:"type"`
 		}
 		if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "resize" {
-			// resize control message - skip debug log
-		} else if len(data) > 0 && (len(data) > 1 || data[0] >= 32) {
-			// Only log if it's not a single control character
-			// This filters out arrow keys, function keys, etc.
-			log.Printf("console ws got %d bytes for VM %s", len(data), vmID)
-		}
-
-		// Ignore resize control messages (no PTY on raw serial console)
-		if ctrl.Type == "resize" {
 			continue
 		}
-		if !hasFifo {
-			continue // read-only mode; VM started before FIFO support
+		if !hasFifo || len(data) == 0 || inputBroken {
+			continue
 		}
-
-		if fifoWriter == nil {
-			// Attempt to (re)open once if writer is not currently available.
-			if writer, openErr := os.OpenFile(consoleFifoPath, os.O_WRONLY, 0); openErr == nil {
-				fifoWriter = writer
-				log.Printf("✅ Reopened console FIFO for VM %s", vmID)
-			} else {
-				log.Printf("⚠️  Failed to open console FIFO for VM %s: %v", vmID, openErr)
-				continue
-			}
-		}
-
-		if _, writeErr := fifoWriter.Write(data); writeErr != nil {
-			// Check if it's a "broken pipe" error (EPIPE) which means the reader closed
-			// This can happen if the VM stops or systemd closes stdin
-			if isEPIPE(writeErr) {
-				log.Printf("⚠️  FIFO broken pipe for VM %s (VM may have stopped): %v", vmID, writeErr)
-				_ = fifoWriter.Close()
-				fifoWriter = nil
-			} else {
-				// Other write errors (disk full, etc.)
-				log.Printf("⚠️  FIFO write error for VM %s: %v", vmID, writeErr)
-			}
-		} else {
-			// Successfully wrote data - don't log every keystroke to reduce noise
-			// log.Printf("✅ FIFO wrote %d bytes for VM %s", len(data), vmID)
+		if _, writeErr := s.manager.WriteConsole(vmID, string(data)); writeErr != nil {
+			// Keep tailing output — a stopped guest still has a readable log —
+			// but stop trying to type into it on every keystroke.
+			log.Printf("console input for VM %s failed: %v", vmID, writeErr)
+			inputBroken = true
 		}
 	}
 
@@ -8237,26 +8281,6 @@ func shouldFilterConsoleNoiseLine(line string) bool {
 		return true
 	}
 	return false
-}
-
-// isEPIPE checks if an error is EPIPE (broken pipe)
-func isEPIPE(err error) bool {
-	if err == nil {
-		return false
-	}
-	// Check for syscall.EPIPE
-	if err == syscall.EPIPE {
-		return true
-	}
-	// Check for *os.PathError with EPIPE
-	if opErr, ok := err.(*os.PathError); ok {
-		if opErr.Err == syscall.EPIPE {
-			return true
-		}
-	}
-	// Check error string as fallback
-	return strings.Contains(strings.ToLower(err.Error()), "broken pipe") ||
-		strings.Contains(strings.ToLower(err.Error()), "epipe")
 }
 
 // consoleTokenCleanup periodically removes expired console tokens from memory.

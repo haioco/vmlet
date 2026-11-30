@@ -267,6 +267,21 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   own address and MAC from the configured base using a stable hash of its name,
   so a restart puts it back on the same address and no two networks collide.
 
+- The guest serial console is reliable and scriptable. The unit sent
+  Firecracker's stdout to the journal, so `console.log` was always empty and the
+  only way to see guest output was `journalctl` on the per-VM unit, interleaved
+  with older commands. It now appends to `console.log` directly. Input was worse:
+  the FIFO only had a writer while something held one, so the moment it dropped
+  to zero writers Firecracker saw EOF on stdin and stopped reading the console
+  permanently — one or two commands, then silence. The VM's own process now
+  keeps a read-write fd on the FIFO for its whole life, so a vmlet restart no
+  longer kills the guest's console. New API: `POST /vms/{id}/console/input`
+  (normalises LF to CR, which the tty treats as Enter) and
+  `GET /vms/{id}/console?offset=N`, which returns only new output plus
+  `next_offset` for polling. Verified live with four sequential commands whose
+  own output appeared in order, and after both a vmlet restart and a VM
+  stop/start.
+
 ## [Unreleased]
 
 ### Added
