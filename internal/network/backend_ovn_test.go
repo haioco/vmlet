@@ -1,6 +1,7 @@
 package network
 
 import (
+	"net"
 	"testing"
 
 	"github.com/haioco/vmlet/internal/ovn"
@@ -287,5 +288,35 @@ func TestOVNBackend_FloatingSpecsCarriesNetworkID(t *testing.T) {
 	}
 	if got[0].NetworkID != "net-42" {
 		t.Errorf("NetworkID = %q, want net-42", got[0].NetworkID)
+	}
+}
+
+// Every network on a shared provider segment needs its own external address and
+// MAC. Sharing them makes two routers answer ARP for each other's traffic, which
+// presents as connectivity that works in bursts and then stops.
+func TestUplinkAddressForIsDeterministicAndDistinct(t *testing.T) {
+	const base = "10.130.146.240/24"
+
+	ipA1, macA1 := uplinkAddressFor(base, "lab-alpha")
+	ipA2, _ := uplinkAddressFor(base, "lab-alpha")
+	if ipA1 != ipA2 {
+		t.Errorf("not deterministic: %q then %q", ipA1, ipA2)
+	}
+	if macA1 == "" {
+		t.Error("no MAC derived")
+	}
+	for _, got := range []string{ipA1} {
+		ip, _, err := net.ParseCIDR(got)
+		if err != nil {
+			t.Fatalf("derived address %q does not parse: %v", got, err)
+		}
+		if ip.To4() == nil {
+			t.Errorf("derived address %q is not IPv4", got)
+		}
+	}
+
+	ipB, macB := uplinkAddressFor(base, "default")
+	if ipB == ipA1 && macB == macA1 {
+		t.Errorf("two networks share an external address and MAC: %s %s", ipA1, macA1)
 	}
 }

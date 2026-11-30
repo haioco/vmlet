@@ -31,6 +31,18 @@ type UplinkSpec struct {
 	// ARP responder for a floating IP and nothing else: no DNAT, no SNAT, and a
 	// guest that cannot be reached or reach out.
 	Chassis string
+	// RouterMAC is the external port's MAC. Empty means the default. It must be
+	// unique per network on a shared provider segment, or two routers answer
+	// ARP for each other's addresses.
+	RouterMAC string
+}
+
+// routerMAC returns the external port MAC, defaulting when unset.
+func (s UplinkSpec) routerMAC() string {
+	if s.RouterMAC != "" {
+		return s.RouterMAC
+	}
+	return GatewayExternalRouterMAC
 }
 
 // ExternalRouterPortName is the router port facing the provider network.
@@ -82,7 +94,7 @@ func (c *Client) EnsureUplink(ctx context.Context, spec UplinkSpec) error {
 			UUID:     namedRef("lrp", lrpName),
 			Name:     lrpName,
 			Networks: []string{spec.RouterIP},
-			MAC:      GatewayExternalRouterMAC,
+			MAC:      spec.routerMAC(),
 			ExternalIDs: map[string]string{
 				"vmlet-managed": "true",
 				"vmlet-network": spec.Network,
@@ -100,11 +112,11 @@ func (c *Client) EnsureUplink(ctx context.Context, spec UplinkSpec) error {
 		if err := c.transact(ctx, append(createOps, refOps...), "create external router port"); err != nil {
 			return err
 		}
-	} else if len(existing.Networks) != 1 || existing.Networks[0] != spec.RouterIP || existing.MAC != GatewayExternalRouterMAC {
+	} else if len(existing.Networks) != 1 || existing.Networks[0] != spec.RouterIP || existing.MAC != spec.routerMAC() {
 		target := &LogicalRouterPort{
 			UUID:     existing.UUID,
 			Networks: []string{spec.RouterIP},
-			MAC:      GatewayExternalRouterMAC,
+			MAC:      spec.routerMAC(),
 		}
 		ops, err := c.api.Where(existing).Update(target, &target.Networks, &target.MAC)
 		if err != nil {

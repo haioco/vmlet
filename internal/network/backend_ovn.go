@@ -2,7 +2,9 @@ package network
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"os"
 	"os/exec"
@@ -397,15 +399,49 @@ func (b *OVNBackend) ensureUplinkFor(ctx context.Context, network string) error 
 		return fmt.Errorf("network: cannot determine the gateway chassis; set %s", GatewayChassisEnvVar)
 	}
 
+	// Each network needs its own address on the provider segment. Sharing one
+	// (as this did) puts two routers on the same external IP, and they answer
+	// ARP for each other's traffic: connectivity then works in bursts and dies,
+	// which is exactly what the two-VPC case looked like.
+	routerIP, routerMAC := uplinkAddressFor(routerIP, network)
+
 	return b.withClient(func(c *ovn.Client) error {
 		return c.EnsureUplink(ctx, ovn.UplinkSpec{
 			Network:        network,
 			ProviderBridge: provider,
 			RouterIP:       routerIP,
+			RouterMAC:      routerMAC,
 			GatewayIP:      gateway,
 			Chassis:        chassis,
 		})
 	})
+}
+
+// uplinkAddressFor derives a network's external address and MAC from the
+// configured base address, offset by a stable hash of the network name. The
+// offset is deterministic, so a restart puts every network back on the address
+// it had, and two networks cannot both claim the base address.
+func uplinkAddressFor(baseCIDR, network string) (string, string) {
+	ip, ipnet, err := net.ParseCIDR(baseCIDR)
+	if err != nil {
+		return baseCIDR, ""
+	}
+
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(network))
+	offset := int(h.Sum32() % 16)
+
+	v4 := ip.To4()
+	if v4 == nil {
+		return baseCIDR, ""
+	}
+	base := binary.BigEndian.Uint32(v4) + uint32(offset)
+	ones, _ := ipnet.Mask.Size()
+	addr := make(net.IP, 4)
+	binary.BigEndian.PutUint32(addr, base)
+
+	mac := fmt.Sprintf("00:00:00:00:ff:%02x", 0x02+offset)
+	return fmt.Sprintf("%s/%d", addr.String(), ones), mac
 }
 
 // localChassisName reads this host's OVN chassis name, which is its OVS

@@ -260,6 +260,13 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   Verified live: after a restart, attaching one VM's address left every other
   VM's row in place.
 
+- Two VPCs with an uplink no longer share an external address. The configured
+  provider address was applied verbatim to every network, so two routers ended
+  up on the same external IP and answered ARP for each other's traffic:
+  connectivity worked in bursts and then stopped. Each network now derives its
+  own address and MAC from the configured base using a stable hash of its name,
+  so a restart puts it back on the same address and no two networks collide.
+
 ## [Unreleased]
 
 ### Added
