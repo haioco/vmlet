@@ -282,6 +282,23 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   own output appeared in order, and after both a vmlet restart and a VM
   stop/start.
 
+- Multi-node clusters. Several vmlet nodes can now share one OVN
+  Northbound/Southbound control plane and be driven through a single front
+  door: a node registry with heartbeats (`GET/POST/DELETE /nodes`,
+  `GET /node/info`), capacity-aware placement (`POST /vms` accepts `node_id`,
+  or picks the least-allocated node), and reverse proxying of every
+  `/vms/{id}/…` call to the node that owns the VM. VPCs created on the front
+  door are replicated to every peer, so a VM placed anywhere lands in the same
+  VPC. Two instances on one host are supported via `MICROVM_SERVICE_TEMPLATE`
+  plus separate work dirs and ports. See `docs/MULTI_NODE.md`.
+- Asking for a VPC a node does not know is now an error instead of silently
+  attaching the VM to `vm-default` with an address from a different subnet.
+- Fixes found by the live two-node test: legacy `local-node` records are still
+  treated as local after a node id is configured (they were being proxied to a
+  nonexistent node and skipped by auto-start); shadow records for remote VMs
+  are no longer marked stopped by the local status sync, are removed by a
+  proxied delete or an owner 404, and are never cached as if they were local.
+
 ## [Unreleased]
 
 ### Added

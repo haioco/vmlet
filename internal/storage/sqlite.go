@@ -152,6 +152,28 @@ func (s *SQLiteStorage) initSchema() error {
 		return fmt.Errorf("failed to create vm_security_rules table: %w", err)
 	}
 
+	// Nodes (cluster registry). The front door keeps one row per peer vmlet so
+	// placement can choose a node and the API can route a VM's requests to the
+	// node that owns it.
+	_, err = s.db.Exec(`
+	CREATE TABLE IF NOT EXISTS nodes (
+		id TEXT PRIMARY KEY,
+		endpoint TEXT NOT NULL,
+		token TEXT NOT NULL DEFAULT '',
+		chassis TEXT NOT NULL DEFAULT '',
+		last_seen DATETIME,
+		vcpus_total INTEGER NOT NULL DEFAULT 0,
+		vcpus_used INTEGER NOT NULL DEFAULT 0,
+		memory_mb_total INTEGER NOT NULL DEFAULT 0,
+		memory_mb_used INTEGER NOT NULL DEFAULT 0,
+		storage_mb_total INTEGER NOT NULL DEFAULT 0,
+		storage_mb_used INTEGER NOT NULL DEFAULT 0,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`)
+	if err != nil {
+		return fmt.Errorf("failed to create nodes table: %w", err)
+	}
+
 	// Create indexes for performance
 	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_vms_status ON vms(status)`)
 	if err != nil {

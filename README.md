@@ -323,6 +323,11 @@ config file → defaults**.
 | `MICROVM_MACVLAN_PARENT` | Parent interface for MACVLAN mode |
 | `MICROVM_MAX_STORAGE_MB` | Per-VM disk cap |
 | `MICROVM_CREATE_WORKERS` / `MICROVM_CREATE_DELAY_MS` | Creation queue concurrency |
+| `MICROVM_NODE_ID` / `MICROVM_NODE_ENDPOINT` | This node's cluster identity and the URL peers reach it on |
+| `MICROVM_PEER_NODES` | Cluster peers to register at startup (`id=endpoint,…`) |
+| `MICROVM_MIGRATION_TOKEN` | Shared node-to-node secret (migration, heartbeats, proxied calls) |
+| `MICROVM_NODE_HEARTBEAT_SEC` | Peer heartbeat interval (default 15 s) |
+| `MICROVM_SERVICE_TEMPLATE` | systemd unit prefix; must differ between two vmlets on one host |
 
 A full example config lives at [`configs/local-dev.json`](configs/local-dev.json);
 production and test variants are alongside it.
@@ -430,6 +435,7 @@ Engineering and operations guides live in [`docs/`](docs/):
 | [DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) · [PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md) | Deploy & harden |
 | [NETWORKING_CONFIGURATION_GUIDE.md](docs/NETWORKING_CONFIGURATION_GUIDE.md) | Bridges, DHCP, MACVLAN, IPv6 |
 | [OVN.md](docs/OVN.md) | OVN backend: architecture, setup, tuning, troubleshooting |
+| [MULTI_NODE.md](docs/MULTI_NODE.md) | Multi-node clusters: registry, placement, proxying, verified two-node test |
 | [STORAGE_CONFIGURATION_GUIDE.md](docs/STORAGE_CONFIGURATION_GUIDE.md) | Local / ZFS / snapshots |
 | [VM_MIGRATION_GUIDE.md](docs/VM_MIGRATION_GUIDE.md) | Live & cold migration |
 | [MONITORING_GUIDE.md](docs/MONITORING_GUIDE.md) | Metrics & alerting |

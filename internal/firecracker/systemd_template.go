@@ -8,8 +8,15 @@ import (
 	"strings"
 )
 
-// systemTemplateName is the unit that runs one VM per instance.
-const systemTemplateName = "firecracker-vm@.service"
+// defaultServiceUnit is the shipped unit file every instance template is
+// rendered from, and the installed name of a default-configured manager.
+const defaultServiceUnit = "firecracker-vm@.service"
+
+// defaultServiceTemplate is the unit template prefix a default-configured
+// manager runs. Two vmlet processes on one host must use different prefixes
+// (see Config.ServiceTemplate), or they overwrite each other's unit and fight
+// over the same per-VM instances.
+const defaultServiceTemplate = "firecracker-vm@"
 
 // systemdUnitDir is where vmlet installs its template unit. /etc takes
 // precedence over /lib, so an install there overrides the distro packaging.
@@ -25,7 +32,10 @@ const systemdUnitDir = "/etc/systemd/system"
 // cause. Regenerating it from live configuration on every start makes the
 // unit self-healing across renames of the work directory and binary.
 func (m *Manager) ensureSystemdTemplate() error {
-	unitPath := filepath.Join(systemdUnitDir, systemTemplateName)
+	// The installed unit is named after this manager's template prefix, so a
+	// second vmlet on the same host (different work dir) gets its own unit
+	// file instead of overwriting the first one's.
+	unitPath := filepath.Join(systemdUnitDir, m.serviceTemplate+".service")
 
 	rendered, err := renderSystemdTemplate(m.workDir, m.firecrackerBin)
 	if err != nil {
@@ -65,7 +75,7 @@ func (m *Manager) ensureSystemdTemplate() error {
 
 // renderSystemdTemplate substitutes the manager's paths into the shipped unit.
 func renderSystemdTemplate(workDir, firecrackerBin string) (string, error) {
-	templatePath := filepath.Join("systemd", systemTemplateName)
+	templatePath := filepath.Join("systemd", defaultServiceUnit)
 	raw, err := os.ReadFile(templatePath)
 	if err != nil {
 		// Fall back to a built-in copy so a binary run from another directory

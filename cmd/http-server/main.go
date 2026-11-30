@@ -212,6 +212,7 @@ type HTTPServer struct {
 	consoleTokens   map[string]*ConsoleToken
 	consoleTokensMu sync.RWMutex
 	nodeDomain      string // public domain of this node (e.g. node1.example.com)
+	listenPort      int    // HTTP port this node listens on (used for its self endpoint)
 }
 
 type tapCacheEntry struct {
@@ -555,6 +556,11 @@ type CreateVMRequest struct {
 	PricePerHour float64 `json:"price_per_hour,omitempty"` // Price in specified currency per hour
 	Currency     string  `json:"currency,omitempty"`       // Currency code (default: IRR)
 
+	// NodeID pins the VM to one node of the cluster. Empty lets the front
+	// door pick the least-allocated node with capacity. Ignored on a single
+	// node, where everything is local anyway.
+	NodeID string `json:"node_id,omitempty"`
+
 	// Legacy fields for backward compatibility
 	VCPUs     uint32 `json:"vcpus,omitempty"`
 	MemoryMB  uint32 `json:"memory_mb,omitempty"`
@@ -644,10 +650,12 @@ type CreateVMResponse struct {
 	IPAddress string `json:"ip_address"`
 	SSHPort   uint32 `json:"ssh_port"`
 	Message   string `json:"message"`
+	NodeID    string `json:"node_id,omitempty"` // node the VM was placed on
 }
 
 type VMStatusResponse struct {
 	ID          string                  `json:"id"`
+	NodeID      string                  `json:"node_id,omitempty"` // node that owns this VM
 	Name        string                  `json:"name"`
 	Status      string                  `json:"status"`
 	ImageName   string                  `json:"image_name,omitempty"` // Added for CLI list display
@@ -981,6 +989,9 @@ func main() {
 		AdoptBridge:    *bridgeAdopt, // host owns the bridge (adopted haioflash host)
 		SSHPortStart:   2200,
 		SSHPortEnd:     2299,
+		// A second vmlet on one host needs its own unit template (and work
+		// dir), or the two processes fight over the same per-VM units.
+		ServiceTemplate: os.Getenv("MICROVM_SERVICE_TEMPLATE"),
 	}
 
 	// Initialize ReservationManager for MAC/IP reservations and anti-spoofing
@@ -1029,6 +1040,10 @@ func main() {
 
 	// Set up persistence file path
 	persistFile := filepath.Join(workDir, "vms-state.json")
+
+	if manager != nil && manager.ServiceTemplate() != "" {
+		vmUnitPrefix = manager.ServiceTemplate()
+	}
 
 	server := &HTTPServer{
 		manager:        manager,
@@ -1224,6 +1239,11 @@ func main() {
 	// Start reboot watcher to auto-restart VMs on guest 'reboot'
 	go server.startRebootWatcher()
 
+	// Multi-node: register statically configured peers, then keep their
+	// capacity and online state fresh.
+	server.seedNodesFromEnv()
+	go server.nodeHeartbeatLoop()
+
 	// Start periodic VM log sweeper: cap console.log/firecracker.log so long-running
 	// guests cannot fill the node's disk (issue #28).
 	go server.startVMLogSweeper()
@@ -1344,6 +1364,12 @@ func main() {
 	router.HandleFunc("/vms/{id}/floating-ip", server.listFloatingIPsHandler).Methods("GET")
 	router.HandleFunc("/vms/{id}/floating-ip/{address}", server.detachFloatingIPHandler).Methods("DELETE")
 
+	// Cluster endpoints: node registry, capacity probes and placement.
+	router.HandleFunc("/nodes", server.listNodesHandler).Methods("GET")
+	router.HandleFunc("/nodes", server.registerNodeHandler).Methods("POST")
+	router.HandleFunc("/nodes/{id}", server.deleteNodeHandler).Methods("DELETE")
+	router.HandleFunc("/node/info", server.nodeInfoHandler).Methods("GET")
+
 	// Network (VPC) management endpoints
 	router.HandleFunc("/networks", server.createNetworkHandler).Methods("POST")
 	router.HandleFunc("/networks", server.listNetworksHandler).Methods("GET")
@@ -1420,6 +1446,7 @@ func main() {
 			port = parsedPort
 		}
 	}
+	server.listenPort = port
 
 	// CORS middleware wrapper
 	corsHandler := func(next http.Handler) http.Handler {
@@ -1441,8 +1468,10 @@ func main() {
 	}
 
 	httpServer := &http.Server{
-		Addr:    fmt.Sprintf(":%d", port),
-		Handler: corsHandler(router),
+		Addr: fmt.Sprintf(":%d", port),
+		// The proxy wraps the router (not the other way round) so CORS and
+		// preflight handling stay exactly as they were for local traffic.
+		Handler: server.proxyVMRequests(corsHandler(router)),
 	}
 
 	// Start server in goroutine
@@ -1915,7 +1944,7 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 
 	microvm := &models.MicroVMInstance{
 		ID:     vmID,
-		NodeID: "local-node",
+		NodeID: s.selfNodeID(),
 		Status: models.MicroVMStatusCreating,
 		Resources: models.ResourceSpecs{
 			VCPUs:     vcpus,
@@ -2114,6 +2143,21 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 		fmt.Printf("   ✅ IPv4 NAT enabled for IPv6-only mode\n")
 	}
 
+	// Multi-node placement happens before anything is stored locally: when
+	// another node wins, this process never owns the VM at all. A forwarded
+	// request skips this so the owning node always serves its own create.
+	if r.Header.Get(forwardedHeader) == "" {
+		node, err := s.choosePlacementNode(req.NodeID, vcpus, memoryMB, storageMB)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		if node != nil {
+			s.proxyCreateToNode(w, r, node, bodyBytes)
+			return
+		}
+	}
+
 	// Store VM
 	// Enforce per-customer quotas BEFORE anything is stored, billed, or enqueued.
 	if err := s.checkCustomerQuota(
@@ -2145,6 +2189,7 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 		IPAddress: microvm.Network.IPAddress,
 		SSHPort:   microvm.Network.SSHPort,
 		Message:   "VM enqueued for creation",
+		NodeID:    microvm.NodeID,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -2153,47 +2198,77 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) listVMsHandler(w http.ResponseWriter, r *http.Request) {
+	current := s.snapshotVMMap()
 	var vms []VMStatusResponse
 
-	// Try to use cached data first for better performance
+	// Remote VMs are always fetched from their owner, on both the cached and
+	// the uncached path. The cache cannot be trusted for them: the periodic
+	// status updater fills it from this node's shadow records, so a cached
+	// list went on showing a remote VM (even a deleted one) for as long as the
+	// entry kept getting refreshed.
+	for _, vm := range current {
+		if s.ownsVM(vm) {
+			continue
+		}
+		live, gone := s.fetchRemoteVMStatus(vm)
+		if gone {
+			// The owner answered 404; the shadow has been dropped already.
+			continue
+		}
+		if live != nil {
+			vms = append(vms, *live)
+			continue
+		}
+		// Owner unreachable: show the shadow, but say so rather than
+		// claiming the VM is stopped or running.
+		status := s.buildVMStatusResponse(vm)
+		status.Status = "unknown"
+		vms = append(vms, *status)
+	}
+
+	cacheHit := false
 	s.vmCacheMutex.RLock()
-	cacheValid := time.Since(s.lastCacheUpdate) < s.cacheExpiry
-	if cacheValid && len(s.vmInfoCache) > 0 {
-		// Use cached data
-		for _, cachedVM := range s.vmInfoCache {
+	if time.Since(s.lastCacheUpdate) < s.cacheExpiry && len(s.vmInfoCache) > 0 {
+		cacheHit = true
+		for id, cachedVM := range s.vmInfoCache {
+			vm, ok := current[id]
+			if !ok || !s.ownsVM(vm) {
+				// Gone from this node, or remote (already handled above).
+				continue
+			}
 			vms = append(vms, *cachedVM)
 		}
-		s.vmCacheMutex.RUnlock()
-
-		// Sort by creation time (newest first) for consistent ordering
-		sortVMsByCreatedAt(vms, true)
-
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Cache-Status", "hit")
-		json.NewEncoder(w).Encode(vms)
-		return
 	}
 	s.vmCacheMutex.RUnlock()
 
-	// Cache miss or expired - build response from live data
-	for _, vm := range s.snapshotVMMap() {
+	for _, vm := range current {
+		if !s.ownsVM(vm) {
+			continue
+		}
+		if cacheHit {
+			if _, cached := s.getCachedVMInfo(vm.ID); cached {
+				continue // already appended from the cache
+			}
+		}
 		status := s.buildVMStatusResponse(vm)
 		vms = append(vms, *status)
-
-		// Cache the individual VM info for future requests
 		s.setCachedVMInfo(vm.ID, status)
+	}
+	if !cacheHit {
+		s.vmCacheMutex.Lock()
+		s.lastCacheUpdate = time.Now()
+		s.vmCacheMutex.Unlock()
 	}
 
 	// Sort by creation time (newest first) for consistent ordering
 	sortVMsByCreatedAt(vms, true)
 
-	// Update cache timestamp
-	s.vmCacheMutex.Lock()
-	s.lastCacheUpdate = time.Now()
-	s.vmCacheMutex.Unlock()
-
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Cache-Status", "miss")
+	if cacheHit {
+		w.Header().Set("X-Cache-Status", "hit")
+	} else {
+		w.Header().Set("X-Cache-Status", "miss")
+	}
 	json.NewEncoder(w).Encode(vms)
 }
 
@@ -5242,6 +5317,13 @@ func (s *HTTPServer) syncVMRealState(vm *models.MicroVMInstance) {
 	if s.manager == nil {
 		return
 	}
+	// A remote VM has no process on this host, so "is it running here?" is
+	// always false. Syncing that used to stamp the front door's shadow record
+	// stopped every 15s while the VM was happily running on its own node.
+	// Its state is owned by that node and read through the proxy.
+	if !s.ownsVM(vm) {
+		return
+	}
 
 	// Check if the VM process is actually running
 	isRunning := s.manager.IsVMProcessRunning(vm.ID)
@@ -5453,7 +5535,7 @@ func (s *HTTPServer) isVMActuallyRunning(vmID string) bool {
 // missing but whose systemd service is active. This covers VMs that predate the
 // current service work-dir (e.g. recovered from billing panel without full disk state).
 func (s *HTTPServer) reattachVMProcess(vm *models.MicroVMInstance) error {
-	serviceName := fmt.Sprintf("firecracker-vm@%s", vm.ID)
+	serviceName := s.manager.ServiceName(vm.ID)
 	out, err := exec.Command("systemctl", "show", "--property=MainPID", "--value", serviceName).Output()
 	if err != nil {
 		return fmt.Errorf("systemctl show failed: %w", err)
@@ -5534,6 +5616,12 @@ func (s *HTTPServer) autoStartVMs() {
 	// Check for VMs that should be auto-started but aren't running
 	autoStartCount := 0
 	for vmID, vm := range s.snapshotVMMap() {
+		// A shadow record for a remote VM is not ours to boot: its node owns
+		// it, and starting a second copy here would put a duplicate MAC and
+		// IP on the shared overlay.
+		if !s.ownsVM(vm) {
+			continue
+		}
 		// Skip VMs that are already running
 		if contains(runningVMs, vmID) {
 			continue
@@ -5611,14 +5699,21 @@ func (s *HTTPServer) autoStartVMs() {
 	}
 }
 
+// vmUnitPrefix is the systemd unit template prefix this process runs VMs
+// under. It mirrors Manager.ServiceTemplate and is set once at startup so the
+// orphan scanner only looks at this instance's units: a second vmlet on the
+// same host uses a different prefix, and reaping its units would stop VMs this
+// process does not own.
+var vmUnitPrefix = "firecracker-vm@"
+
 // parseVMUnitName extracts the firecracker-vm unit name from a systemctl list-units row.
 // systemctl prefixes failed units with a red "●" bullet (and other state markers), so the
 // unit name is NOT necessarily the first whitespace-separated field.
 func parseVMUnitName(line string) (unitName, vmID string, ok bool) {
 	for _, f := range strings.Fields(line) {
-		if strings.HasPrefix(f, "firecracker-vm@") {
+		if strings.HasPrefix(f, vmUnitPrefix) {
 			unitName = f
-			vmID = strings.TrimPrefix(f, "firecracker-vm@")
+			vmID = strings.TrimPrefix(f, vmUnitPrefix)
 			vmID = strings.TrimSuffix(vmID, ".service")
 			return unitName, vmID, true
 		}
@@ -5628,7 +5723,7 @@ func parseVMUnitName(line string) (unitName, vmID string, ok bool) {
 
 // listFailedVMUnits returns the raw output of systemctl list-units for failed firecracker VMs.
 func listFailedVMUnits() (string, error) {
-	cmd := exec.Command("systemctl", "list-units", "firecracker-vm@*", "--state=failed",
+	cmd := exec.Command("systemctl", "list-units", vmUnitPrefix+"*", "--state=failed",
 		"--no-legend", "--no-pager", "--plain", "--full")
 	cmd.Env = append(os.Environ(), "SYSTEMD_COLORS=0", "TERM=dumb")
 	out, err := cmd.Output()
@@ -6892,6 +6987,7 @@ func (s *HTTPServer) buildVMStatusResponse(vm *models.MicroVMInstance) *VMStatus
 
 	return &VMStatusResponse{
 		ID:        vm.ID,
+		NodeID:    vm.NodeID,
 		Name:      name,
 		Status:    string(vm.Status),
 		ImageName: imageName, // Include image name for CLI display
@@ -8412,6 +8508,10 @@ func (s *HTTPServer) detachFloatingIPHandler(w http.ResponseWriter, r *http.Requ
 // createNetworkHandler: POST /networks
 func (s *HTTPServer) createNetworkHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		// ID is normally generated here. The cluster front door sets it when
+		// replicating a VPC to its peers, because every node must refer to
+		// the same logical switch by the same id.
+		ID         string   `json:"id"`
 		Name       string   `json:"name"`
 		CIDR       string   `json:"cidr"`
 		Gateway    string   `json:"gateway"`
@@ -8431,12 +8531,15 @@ func (s *HTTPServer) createNetworkHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	nw := &models.Network{
-		ID:         uuid.New().String(),
+		ID:         req.ID,
 		Name:       req.Name,
 		CIDR:       req.CIDR,
 		Gateway:    req.Gateway,
 		DNSServers: req.DNSServers,
 		CreatedAt:  time.Now(),
+	}
+	if nw.ID == "" {
+		nw.ID = uuid.New().String()
 	}
 	if nw.Gateway == "" {
 		_, ipNet, err := net.ParseCIDR(req.CIDR)
@@ -8458,6 +8561,15 @@ func (s *HTTPServer) createNetworkHandler(w http.ResponseWriter, r *http.Request
 	// Wire into OVN backend if running
 	if b := s.manager.GetOVNBackend(); b != nil {
 		b.SetNetworks(toOVNNetworks(appendNetworks(s, nw)))
+	}
+
+	// A cluster shares one OVN control plane but each node keeps its own
+	// network rows (that is where CIDR, gateway and DNS come from when it
+	// allocates an address). Push the new VPC to every peer so a VM placed on
+	// any node lands in the same VPC. A forwarded create is itself a replica
+	// and must not replicate onwards.
+	if r.Header.Get(forwardedHeader) == "" {
+		s.replicateNetworkToPeers(nw)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

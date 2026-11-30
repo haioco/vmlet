@@ -220,6 +220,15 @@ func (b *OVNBackend) networkForVM(vmID string) string {
 
 // networkDef returns the definition for a network ID, falling back to the
 // default network.
+// hasNetwork reports whether this node serves the named network. The map is
+// keyed by network id, which is what the API passes on VM create.
+func (b *OVNBackend) hasNetwork(id string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	_, ok := b.networks[id]
+	return ok
+}
+
 func (b *OVNBackend) networkDef(id string) *OVNNetwork {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -447,6 +456,11 @@ func uplinkAddressFor(baseCIDR, network string) (string, string) {
 // localChassisName reads this host's OVN chassis name, which is its OVS
 // system-id. Every node in a cluster has a different one, so the gateway
 // chassis is never hardcoded.
+// LocalChassisName returns this host's OVN chassis name (its OVS system-id),
+// or "" when OVS is not installed. The node registry records it so placement
+// and gateway HA can reason about which chassis a node provides.
+func LocalChassisName() string { return localChassisName() }
+
 func localChassisName() string {
 	out, err := exec.Command("ovs-vsctl", "get", "open", ".", "external_ids:system-id").Output()
 	if err != nil {
@@ -532,6 +546,14 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 
 	if networkID == "" {
 		networkID = "default"
+	}
+	// Refuse an unknown network instead of falling back to "default".
+	// networkDef deliberately falls back for reads, but using it here meant a
+	// VM asking for VPC lab-alpha on a node that only knows "default" was
+	// attached to vm-default with an address from a different subnet — the
+	// create succeeded and the VM simply could not reach its neighbours.
+	if networkID != "default" && !b.hasNetwork(networkID) {
+		return nil, fmt.Errorf("network: unknown network %q on this node; create the VPC on this node first (a cluster front door replicates VPCs to its peers)", networkID)
 	}
 	network := b.networkDef(networkID).Name
 	if network == "" {

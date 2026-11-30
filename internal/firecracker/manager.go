@@ -120,6 +120,7 @@ type Manager struct {
 	workDir         string
 	firecrackerBin  string
 	jailerBin       string
+	serviceTemplate string
 
 	// consoleFIFOs holds open O_RDWR file descriptors for each VM's console.in
 	// named pipe. Keeping a read+write fd open prevents systemd from blocking
@@ -157,9 +158,14 @@ type Config struct {
 	// AdoptBridge declares the configured bridge host-owned: vmlet uses it
 	// as-is and never creates, addresses, NATs or deletes it. See
 	// network.NetworkConfig.AdoptBridge.
-	AdoptBridge  bool `json:"adopt_bridge"`
-	SSHPortStart int  `json:"ssh_port_start"`
-	SSHPortEnd   int  `json:"ssh_port_end"`
+	AdoptBridge bool `json:"adopt_bridge"`
+	// ServiceTemplate is the systemd unit template prefix this manager runs
+	// VMs under ("firecracker-vm@" by default). Two vmlet processes sharing a
+	// host must use different prefixes and work dirs, or they install the
+	// same unit file and start each other's VMs.
+	ServiceTemplate string `json:"service_template"`
+	SSHPortStart    int    `json:"ssh_port_start"`
+	SSHPortEnd      int    `json:"ssh_port_end"`
 }
 
 // calculateVMIP calculates a consistent IP address for a VM based on its ID
@@ -238,6 +244,9 @@ func NewManager(config *Config, reservationMgr *network.ReservationManager) (*Ma
 	}
 	if config.SSHPortEnd == 0 {
 		config.SSHPortEnd = 2299
+	}
+	if config.ServiceTemplate == "" {
+		config.ServiceTemplate = defaultServiceTemplate
 	}
 
 	// Normalize work directory to absolute path and ensure it exists
@@ -403,6 +412,7 @@ func NewManager(config *Config, reservationMgr *network.ReservationManager) (*Ma
 		workDir:         config.WorkDir,
 		firecrackerBin:  config.FirecrackerBin,
 		jailerBin:       config.JailerBin,
+		serviceTemplate: config.ServiceTemplate,
 	}
 
 	// Bring the selected network backend up. For OVN this connects to the
@@ -425,7 +435,7 @@ func NewManager(config *Config, reservationMgr *network.ReservationManager) (*Ma
 	// non-root or container start still succeeds; the VM start path reports
 	// a real error if the template genuinely cannot be written.
 	if err := manager.ensureSystemdTemplate(); err != nil {
-		fmt.Printf("⚠️  Could not install the %s systemd template: %v\n", systemTemplateName, err)
+		fmt.Printf("⚠️  Could not install the %s systemd template: %v\n", manager.serviceTemplate+".service", err)
 	}
 
 	// Skip system validation for now to avoid hanging
@@ -1541,14 +1551,14 @@ func (m *Manager) startFirecracker(ctx context.Context, microvmID, configPath, s
 	}
 
 	// Use systemd template service for VM independence
-	serviceName := fmt.Sprintf("firecracker-vm@%s", microvmID)
+	serviceName := m.ServiceName(microvmID)
 
 	// The template has to exist with the right paths, and it has to be
 	// regenerated whenever this host's work dir or Firecracker binary changes.
 	// A stale one (e.g. left by a previous install pointing at a removed
 	// directory) fails with an opaque "208/STDIN" from systemd.
 	if err := m.ensureSystemdTemplate(); err != nil {
-		return fmt.Errorf("failed to install %s systemd template: %w", systemTemplateName, err)
+		return fmt.Errorf("failed to install %s systemd template: %w", m.serviceTemplate+".service", err)
 	}
 
 	// Remove existing socket
@@ -1601,7 +1611,7 @@ func (m *Manager) startFirecracker(ctx context.Context, microvmID, configPath, s
 // that, marked the VM stopped, and a subsequent delete reported success while
 // the guest kept the zvol, TAP and IP. Always escalate and verify here.
 func (m *Manager) stopFirecracker(ctx context.Context, microvmID string, force bool) error {
-	serviceName := fmt.Sprintf("firecracker-vm@%s", microvmID)
+	serviceName := m.ServiceName(microvmID)
 
 	if force {
 		// Kill the process, then ask systemd to bring the unit down as well so
@@ -1655,6 +1665,17 @@ func (m *Manager) stopFirecracker(ctx context.Context, microvmID string, force b
 	return nil
 }
 
+// ServiceName returns the systemd unit instance that runs a VM, e.g.
+// "firecracker-vm@lab-vm-5.service" — under this manager's template prefix.
+func (m *Manager) ServiceName(vmID string) string {
+	return m.serviceTemplate + vmID + ".service"
+}
+
+// ServiceTemplate returns the unit template prefix this manager runs VMs
+// under. Callers that scan `systemctl list-units` use it to recognise their
+// own units (a second vmlet on the same host uses a different prefix).
+func (m *Manager) ServiceTemplate() string { return m.serviceTemplate }
+
 // serviceActiveState returns `systemctl is-active` output for a unit
 // (active / activating / reloading / inactive / failed / unknown).
 func serviceActiveState(serviceName string) string {
@@ -1669,7 +1690,7 @@ func serviceActiveState(serviceName string) string {
 // so re-issued StartMicroVM while the guest was already booting and produced
 // spurious restarts of running VMs (observed in the image E2E run).
 func (m *Manager) IsVMProcessRunning(vmID string) bool {
-	serviceName := fmt.Sprintf("firecracker-vm@%s", vmID)
+	serviceName := m.ServiceName(vmID)
 
 	output, _ := exec.Command("systemctl", "is-active", serviceName).CombinedOutput()
 	switch strings.TrimSpace(string(output)) {
