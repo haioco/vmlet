@@ -248,6 +248,18 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   than the default one, and attaching to an isolated VPC is refused with an
   actionable error instead of silently writing a rule that does nothing.
 
+- Floating IPs no longer disappear on restart. `ReconcileNAT` prunes every
+  vmlet-managed row absent from the desired set, and that set was built from an
+  in-memory cache which is empty after a restart, so the first attach or detach
+  afterwards deleted every floating IP attached before it — in both directions,
+  since the same row answers ARP for the address. The cache is now rebuilt from
+  the Northbound DB before any reconcile, each row records its network id so the
+  address goes back on its own router, and the stale requirement that a VM's MAC
+  be cached before its addresses count is gone (the row no longer carries
+  `external_mac`, so an uncached MAC dropped the address for no reason).
+  Verified live: after a restart, attaching one VM's address left every other
+  VM's row in place.
+
 ## [Unreleased]
 
 ### Added

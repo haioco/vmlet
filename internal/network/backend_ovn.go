@@ -61,6 +61,10 @@ type OVNBackend struct {
 	vmMACs map[string]string
 	// vmAddresses caches each VM's private address.
 	vmAddresses map[string]string
+	// floatingLoaded records whether the floating-IP cache has been rebuilt
+	// from the Northbound DB. Until it has, a reconcile would prune rows this
+	// process simply does not know about yet.
+	floatingLoaded bool
 }
 
 // Compile-time check that the backend satisfies the interface.
@@ -349,6 +353,10 @@ func (b *OVNBackend) Initialize() error {
 	b.ovn = client
 	b.ovs = ovsClient
 	b.mu.Unlock()
+
+	if err := b.ensureFloatingLoaded(ctx); err != nil {
+		return fmt.Errorf("network: cannot restore floating IPs from the Northbound DB: %w", err)
+	}
 
 	if err := b.reconcileTopology(ctx); err != nil {
 		return err
@@ -899,6 +907,10 @@ func (b *OVNBackend) AttachFloatingIP(vmID, externalIP string) error {
 	}
 	ctx := context.Background()
 
+	if err := b.ensureFloatingLoaded(ctx); err != nil {
+		return err
+	}
+
 	internalIP, _, err := b.vmEndpoint(ctx, vmID)
 	if err != nil {
 		return err
@@ -991,16 +1003,22 @@ func requireUplink(ctx context.Context, c *ovn.Client, network string) error {
 func (b *OVNBackend) DetachFloatingIP(vmID, externalIP string) error {
 	ctx := context.Background()
 
+	if err := b.ensureFloatingLoaded(ctx); err != nil {
+		return err
+	}
+
 	b.mu.Lock()
 	port := b.vmPorts[vmID]
 	_, held := b.vmFloating[vmID][externalIP]
+	remaining := len(b.vmFloating[vmID])
 	delete(b.vmFloating[vmID], externalIP)
 	b.mu.Unlock()
 
-	// A VM with no logical port cannot carry a NAT rule, so there is nothing
-	// to withdraw. Checking before the cache avoids a pointless DB round trip
-	// (and a misleading "not initialised" error) for a never-allocated VM.
-	if port == "" {
+	// A VM this process has never heard of cannot carry a NAT rule we own, so
+	// there is nothing to withdraw. Note this cannot key off the port alone:
+	// after a restart the port cache is empty while the VM's addresses, just
+	// restored from the database, are not.
+	if port == "" && !held && remaining == 0 {
 		return nil
 	}
 
@@ -1132,8 +1150,9 @@ func (b *OVNBackend) floatingSpecs(skipVMID string) []ovn.FloatingIP {
 	// resolving a network that is not cached reads the Northbound DB, and doing
 	// that with the lock held would block every other allocation.
 	type entry struct {
-		mac   string
-		addrs map[string]string
+		mac       string
+		networkID string
+		addrs     map[string]string
 	}
 	b.mu.RLock()
 	entries := map[string]entry{}
@@ -1141,10 +1160,10 @@ func (b *OVNBackend) floatingSpecs(skipVMID string) []ovn.FloatingIP {
 		if vmID == skipVMID {
 			continue
 		}
-		if b.vmMACs[vmID] == "" {
-			continue
-		}
-		entries[vmID] = entry{mac: b.vmMACs[vmID], addrs: addrs}
+		// No MAC requirement: the row no longer carries external_mac, so a VM
+		// whose MAC this process has not cached (i.e. after a restart) must
+		// still have its addresses in the desired set, or they get pruned.
+		entries[vmID] = entry{mac: b.vmMACs[vmID], networkID: b.vmNetwork[vmID], addrs: addrs}
 	}
 	b.mu.RUnlock()
 
@@ -1162,6 +1181,7 @@ func (b *OVNBackend) floatingSpecs(skipVMID string) []ovn.FloatingIP {
 				VMID:       vmID,
 				ExternalIP: pub,
 				InternalIP: priv,
+				NetworkID:  e.networkID,
 				MAC:        e.mac,
 				Router:     router,
 			})
@@ -1428,4 +1448,67 @@ func (b *OVNBackend) Reconcile() error {
 		return fmt.Errorf("network: OVN backend is not initialised")
 	}
 	return b.reconcileTopology(context.Background())
+}
+
+// rebuildFloatingState repopulates the floating-IP cache from the Northbound DB.
+//
+// Without this, the first attach or detach after a restart reconciles from an
+// empty desired set, and ReconcileNAT prunes every vmlet-managed row it does not
+// recognise — i.e. every floating IP attached before the restart. The VMs lose
+// their public addresses silently, and since the NAT row is also what answers
+// ARP for them, they lose them in both directions at once.
+func (b *OVNBackend) rebuildFloatingState(ctx context.Context) error {
+	return b.withClient(func(c *ovn.Client) error {
+		rows, err := c.ListNATs(ctx)
+		if err != nil {
+			return err
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, row := range rows {
+			if row.Type != ovn.NATTypeDNATAndSNAT {
+				continue
+			}
+			if row.ExternalIDs["vmlet-managed"] != "true" {
+				continue
+			}
+			vmID := row.ExternalIDs["vmlet-vm"]
+			if vmID == "" || row.ExternalIP == "" || row.LogicalIP == "" {
+				continue
+			}
+			if b.vmFloating[vmID] == nil {
+				b.vmFloating[vmID] = map[string]string{}
+			}
+			b.vmFloating[vmID][row.ExternalIP] = row.LogicalIP
+			if id := row.ExternalIDs["vmlet-network-id"]; id != "" {
+				b.vmNetwork[vmID] = id
+			}
+		}
+		return nil
+	})
+}
+
+// ensureFloatingLoaded loads the floating-IP state once per process. It is
+// called before every operation that reconciles the NAT table, so a reconcile
+// can never run against an empty desired set.
+func (b *OVNBackend) ensureFloatingLoaded(ctx context.Context) error {
+	b.mu.RLock()
+	loaded := b.floatingLoaded
+	initialised := b.ovn != nil
+	b.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+	if !initialised {
+		// No database to restore from: the in-process cache is the whole truth,
+		// and there is certainly nothing to prune.
+		return nil
+	}
+	if err := b.rebuildFloatingState(ctx); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.floatingLoaded = true
+	b.mu.Unlock()
+	return nil
 }

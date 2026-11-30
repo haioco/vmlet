@@ -47,6 +47,10 @@ type FloatingIP struct {
 	MAC string
 	// Router is the logical router the NAT rule is installed on.
 	Router string
+	// NetworkID is the network the VM belongs to. It is recorded on the row so
+	// the address can be put back on the right router after a restart: the
+	// in-process cache that used to supply it is empty by then.
+	NetworkID string
 }
 
 // natExternalIDs marks a row as vmlet-managed and identifies it by external IP
@@ -59,6 +63,15 @@ func natExternalIDs(vmID, externalIP string) map[string]string {
 	}
 }
 
+// natNetworkExternalIDs is the optional second half of a floating IP's
+// identity: which network's router it belongs on.
+func natNetworkExternalIDs(networkID string) map[string]string {
+	if networkID == "" {
+		return nil
+	}
+	return map[string]string{"vmlet-network-id": networkID}
+}
+
 // toNAT renders the floating IP as a dnat_and_snat row, so the VM can both be
 // reached on the public address and originate traffic from it.
 //
@@ -69,8 +82,12 @@ func natExternalIDs(vmID, externalIP string) map[string]string {
 // router answers ARP for the public address with its own external port MAC,
 // which is the configuration verified live on this host.
 func (f FloatingIP) toNAT(vmID string) *NAT {
+	ids := natExternalIDs(vmID, f.ExternalIP)
+	for k, v := range natNetworkExternalIDs(f.NetworkID) {
+		ids[k] = v
+	}
 	return &NAT{
-		ExternalIDs: natExternalIDs(vmID, f.ExternalIP),
+		ExternalIDs: ids,
 		ExternalIP:  f.ExternalIP,
 		LogicalIP:   f.InternalIP,
 		Type:        NATTypeDNATAndSNAT,

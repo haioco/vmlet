@@ -249,13 +249,43 @@ func TestOVNBackend_FloatingSpecsSkipAndMacPerVM(t *testing.T) {
 	}
 }
 
-func TestOVNBackend_FloatingSpecsNeedsCachedMAC(t *testing.T) {
+// A restart empties the MAC cache but must not empty the desired set: ReconcileNAT
+// prunes anything absent from it, so requiring a cached MAC would delete every
+// floating IP the process has not re-learned yet.
+func TestOVNBackend_FloatingSpecsSurviveEmptyMACCache(t *testing.T) {
 	b := &OVNBackend{
 		config: &NetworkConfig{BridgeName: "br-int", BridgeCIDR: "10.0.0.0/24"}, network: "alpha",
 		vmPorts: map[string]string{}, vmFloating: map[string]map[string]string{}, vmMACs: map[string]string{}, vmAddresses: map[string]string{},
 	}
 	b.vmFloating["vm-1"] = map[string]string{"1.2.3.4": "10.0.0.10"}
-	if got := b.floatingSpecs(""); len(got) != 0 {
-		t.Errorf("a VM with no cached MAC produced %d specs; the row would answer ARP with nothing", len(got))
+
+	got := b.floatingSpecs("")
+	if len(got) != 1 {
+		t.Fatalf("specs = %d, want 1: an uncached MAC must not drop the address", len(got))
+	}
+	if got[0].ExternalIP != "1.2.3.4" || got[0].InternalIP != "10.0.0.10" {
+		t.Errorf("spec = %+v", got[0])
+	}
+}
+
+// The network id travels on the row so a restore can put the address back on the
+// right router; without it every restored address lands on the default network.
+func TestOVNBackend_FloatingSpecsCarriesNetworkID(t *testing.T) {
+	b := &OVNBackend{
+		config: &NetworkConfig{BridgeName: "br-int", BridgeCIDR: "10.0.0.0/24"}, network: "alpha",
+		vmPorts:   map[string]string{},
+		vmNetwork: map[string]string{"vm-1": "net-42"},
+		vmFloating: map[string]map[string]string{
+			"vm-1": {"1.2.3.4": "10.0.0.10"},
+		},
+		vmMACs: map[string]string{}, vmAddresses: map[string]string{},
+	}
+
+	got := b.floatingSpecs("")
+	if len(got) != 1 {
+		t.Fatalf("specs = %d, want 1", len(got))
+	}
+	if got[0].NetworkID != "net-42" {
+		t.Errorf("NetworkID = %q, want net-42", got[0].NetworkID)
 	}
 }
