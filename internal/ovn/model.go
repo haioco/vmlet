@@ -72,6 +72,28 @@ type LogicalRouterPort struct {
 	Peer        *string           `ovsdb:"peer"`
 	Options     map[string]string `ovsdb:"options"`
 	ExternalIDs map[string]string `ovsdb:"external_ids"`
+	// HAChassisGroup is the group that may host this port's gateway. It is the
+	// clustered alternative to a router pinned with options:chassis.
+	HAChassisGroup *string `ovsdb:"ha_chassis_group"`
+}
+
+// HAChassis is one member of an HA_Chassis_Group: a chassis name and the
+// priority it runs a gateway at. Higher priority wins.
+type HAChassis struct {
+	UUID        string            `ovsdb:"_uuid"`
+	ChassisName string            `ovsdb:"chassis_name"`
+	Priority    int               `ovsdb:"priority"`
+	ExternalIDs map[string]string `ovsdb:"external_ids"`
+}
+
+// HAChassisGroup is the set of chassis eligible to host a gateway. Referencing
+// it from a router port lets OVN move the gateway to another chassis when the
+// active one fails, instead of pinning it with options:chassis.
+type HAChassisGroup struct {
+	UUID        string            `ovsdb:"_uuid"`
+	Name        string            `ovsdb:"name"`
+	HAChassis   []string          `ovsdb:"ha_chassis"`
+	ExternalIDs map[string]string `ovsdb:"external_ids"`
 }
 
 // NewClientDBModel builds the libovsdb model of the tables vmlet manages.
@@ -86,5 +108,7 @@ func NewClientDBModel() (model.ClientDBModel, error) {
 		"NAT":                         &NAT{},
 		"DNS":                         &DNS{},
 		"ACL":                         &ACL{},
+		"HA_Chassis":                  &HAChassis{},
+		"HA_Chassis_Group":            &HAChassisGroup{},
 	})
 }

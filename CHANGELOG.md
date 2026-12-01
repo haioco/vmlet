@@ -310,6 +310,26 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   `409 Conflict` rather than a second DNAT row for the same address. Two rows
   for one external IP silently split inbound traffic between the two guests.
 
+- Multi-node gateways are no longer pinned to one chassis. A VPC's external
+  router port now references an `HA_Chassis_Group`, so OVN can move the gateway
+  to another chassis when the active one fails; the old `options:chassis` pin is
+  cleared on upgrade. `MICROVM_OVN_GATEWAY_CHASSIS` accepts a comma-separated
+  list in failover order. Verified on the laptop cluster: both VPCs have a
+  group, the external router port points at it, the router has no `chassis`
+  option, and floating IPs on two nodes still answer inbound pings and complete
+  an SSH handshake.
+
+- Spread placement: `POST /vms` accepts `spread_group`. Placement prefers the
+  node hosting the fewest VMs in that group (utilisation breaks ties), so a set
+  of VMs is distributed instead of piling onto the emptiest node. Verified with
+  three VMs: two landed on laptop-b and one on laptop-a, the balanced result for
+  two nodes.
+
+- VPC deletes are replicated to peers. Creating a VPC was pushed to every node
+  but deleting it only removed the row locally, so peers kept serving a VPC the
+  owner no longer had. Subnet deletes already replicated. Verified live: a test
+  VPC existed on both nodes, and deleting it on A removed it from B.
+
 ## [Unreleased]
 
 ### Added

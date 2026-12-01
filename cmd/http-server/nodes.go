@@ -426,6 +426,14 @@ func nodeHasCapacity(n *storage.NodeRecord, vcpus, memoryMB, storageMB uint32) b
 // node", which keeps the single-node path completely unchanged. With no
 // explicit node_id the least-allocated node wins, so a cluster fills evenly.
 func (s *HTTPServer) choosePlacementNode(nodeID string, vcpus, memoryMB, storageMB uint32) (*storage.NodeRecord, error) {
+	return s.choosePlacementFor(nodeID, "", vcpus, memoryMB, storageMB)
+}
+
+// choosePlacementFor is choosePlacementNode with an optional spread group. When
+// a group is set, the node already hosting the fewest members wins before
+// utilisation is considered; utilisation is the tie-breaker, so a group of N
+// lands on N nodes instead of piling onto the emptiest one.
+func (s *HTTPServer) choosePlacementFor(nodeID, spreadGroup string, vcpus, memoryMB, storageMB uint32) (*storage.NodeRecord, error) {
 	self := s.selfNodeID()
 
 	if nodeID != "" {
@@ -478,17 +486,51 @@ func (s *HTTPServer) choosePlacementNode(nodeID string, vcpus, memoryMB, storage
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no online node has capacity for %d MB RAM / %d MB disk", memoryMB, storageMB)
 	}
+	counts := map[string]int{}
+	if spreadGroup != "" {
+		counts = s.spreadGroupCounts(spreadGroup)
+	}
 	best := candidates[0]
 	bestScore := placementScore(best)
+	bestCount := counts[best.ID]
 	for _, c := range candidates[1:] {
-		if sc := placementScore(c); sc < bestScore {
-			best, bestScore = c, sc
+		count := counts[c.ID]
+		score := placementScore(c)
+		// Spread dominates: a node with fewer group members wins even if it is
+		// fuller. Only equal counts fall back to the least-allocated rule.
+		if count < bestCount || (count == bestCount && score < bestScore) {
+			best, bestScore, bestCount = c, score, count
 		}
 	}
 	if best.ID == self {
 		return nil, nil
 	}
 	return best, nil
+}
+
+// spreadGroupCounts counts the VMs in a spread group by owning node. It uses
+// the registry rather than asking every peer, which is exact for VMs created
+// through this front door: their shadow records carry the group label.
+func (s *HTTPServer) spreadGroupCounts(group string) map[string]int {
+	counts := map[string]int{}
+	if s.vmStateStorage == nil || group == "" {
+		return counts
+	}
+	vms, err := s.vmStateStorage.LoadAllVMs()
+	if err != nil {
+		return counts
+	}
+	for _, vm := range vms {
+		if vm == nil || vm.Metadata.Labels["spread_group"] != group {
+			continue
+		}
+		node := vm.NodeID
+		if node == "" {
+			node = s.selfNodeID()
+		}
+		counts[node]++
+	}
+	return counts
 }
 
 // placementScore ranks a node by how full its memory is; lower is emptier.
@@ -504,7 +546,7 @@ func placementScore(n *storage.NodeRecord) float64 {
 // owning node answered (including its errors). The front door also keeps a
 // shadow record: that is what lets /vms list the VM and lets the proxy find
 // its owner without asking every peer on every request.
-func (s *HTTPServer) proxyCreateToNode(w http.ResponseWriter, r *http.Request, node *storage.NodeRecord, body []byte) {
+func (s *HTTPServer) proxyCreateToNode(w http.ResponseWriter, r *http.Request, node *storage.NodeRecord, body []byte, spreadGroup string) {
 	log.Printf("🖥️  placing VM on node %s (%s)", node.ID, node.Endpoint)
 
 	req, err := http.NewRequest(http.MethodPost, node.Endpoint+"/vms", bytes.NewReader(body))
@@ -535,7 +577,7 @@ func (s *HTTPServer) proxyCreateToNode(w http.ResponseWriter, r *http.Request, n
 			ID string `json:"id"`
 		}
 		if json.Unmarshal(respBody, &created) == nil && created.ID != "" {
-			s.recordRemoteVM(created.ID, node.ID)
+			s.recordRemoteVM(created.ID, node.ID, spreadGroup)
 		}
 	}
 
@@ -548,7 +590,13 @@ func (s *HTTPServer) proxyCreateToNode(w http.ResponseWriter, r *http.Request, n
 // recordRemoteVM stores a shadow record for a VM another node owns. AutoStart
 // is deliberately false: the owning node starts and restarts it, and this
 // process must never boot a second copy on its own chassis.
-func (s *HTTPServer) recordRemoteVM(vmID, nodeID string) {
+func (s *HTTPServer) recordRemoteVM(vmID, nodeID, spreadGroup string) {
+	labels := map[string]string{}
+	if spreadGroup != "" {
+		// Placement on later creates counts this shadow, so the group must be
+		// recorded here, not only on the owning node.
+		labels["spread_group"] = spreadGroup
+	}
 	s.setVM(vmID, &models.MicroVMInstance{
 		ID:     vmID,
 		NodeID: nodeID,
@@ -556,6 +604,7 @@ func (s *HTTPServer) recordRemoteVM(vmID, nodeID string) {
 		Metadata: models.MicroVMMetadata{
 			CreatedAt: time.Now(),
 			AutoStart: false,
+			Labels:    labels,
 		},
 	})
 	s.persistVMState()
@@ -749,6 +798,36 @@ func (s *HTTPServer) syncNetworksToNode(node *storage.NodeRecord) {
 			}
 		}
 	}
+}
+
+// replicateNetworkDeleteToPeers removes a deleted VPC from every registered
+// peer. Creates were replicated but deletes were not, so a peer kept serving a
+// VPC that no longer existed on the node that owned it — and, worse, kept
+// programming its OVN topology on the next reconcile.
+func (s *HTTPServer) replicateNetworkDeleteToPeers(networkID string) {
+	if s.vmStateStorage == nil {
+		return
+	}
+	peers, err := s.vmStateStorage.ListNodes()
+	if err != nil {
+		return
+	}
+	for _, n := range peers {
+		if n.ID == s.selfNodeID() {
+			continue
+		}
+		if err := s.deleteNetworkOnNode(n, networkID); err != nil {
+			fmt.Printf("nodes: cannot delete network %s on %s: %v\n", networkID, n.ID, err)
+		}
+	}
+}
+
+// deleteNetworkOnNode asks a peer to forget a VPC. Deleting a VPC that is
+// already absent is success, so a retry after a partial failure is safe.
+func (s *HTTPServer) deleteNetworkOnNode(node *storage.NodeRecord, networkID string) error {
+	return s.subnetPeerRequest(node, http.MethodDelete,
+		node.Endpoint+"/networks/"+networkID, nil,
+		http.StatusOK, http.StatusNotFound)
 }
 
 func (s *HTTPServer) pushNetworkToNode(node *storage.NodeRecord, nw *models.Network) error {

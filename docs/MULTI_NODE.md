@@ -22,6 +22,7 @@ at one.
 | `MICROVM_NODE_HEARTBEAT_SEC` | Heartbeat interval. | `15` |
 | `MICROVM_SERVICE_TEMPLATE` | systemd unit template prefix. | `firecracker-vm@` |
 | `MICROVM_WORK_DIR` | Per-node state (its own `vms-state.db`). | `./work` |
+| `MICROVM_OVN_GATEWAY_CHASSIS` | Comma-separated chassis names, in failover order, that may host a VPC gateway. Defaults to this host's chassis. | local chassis |
 
 Two vmlet processes on one host **must** have different `MICROVM_WORK_DIR`,
 `PORT` and `MICROVM_SERVICE_TEMPLATE`. Otherwise they install the same systemd
@@ -40,6 +41,7 @@ the process does.
 | `DELETE /nodes/{id}` | Remove a peer from the registry. Does not touch its VMs. |
 | `GET /node/info` | This node's self-report (what peers heartbeat). |
 | `POST /vms` with `node_id` | Pin the VM to a node. Without it, the least-allocated node with capacity wins. |
+| `POST /vms` with `spread_group` | Prefer the node with the fewest VMs in the same group, then least-allocated. Distributes a set of VMs across nodes. |
 
 Everything under `/vms/{id}/…` — start, stop, delete, console, console input,
 logs, floating IPs, port forwards, stats — is proxied to the owning node, so a
@@ -48,9 +50,11 @@ caller only ever talks to the front door.
 ## How placement and proxying work
 
 * **Placement** picks the candidate with the lowest memory-utilisation ratio
-  among nodes that have capacity. A node with unknown capacity is not excluded
-  (a failed probe must not blacklist a node forever). This node is always a
-  candidate, so a cluster of one behaves exactly like a standalone server.
+  among nodes that have capacity. With `spread_group`, the node hosting the
+  fewest members of that group wins first, and utilisation only breaks ties. A
+  node with unknown capacity is not excluded (a failed probe must not blacklist
+  a node forever). This node is always a candidate, so a cluster of one behaves
+  exactly like a standalone server.
 * **Shadow records.** When the front door places a VM elsewhere it stores a
   shadow record (`node_id` set, `auto_start` false). That is what makes the VM
   appear in `GET /vms` and lets the proxy find its owner without asking every
@@ -64,7 +68,8 @@ caller only ever talks to the front door.
 * **VPC replication.** The NB is shared, but each node keeps its own network
   rows (CIDR, gateway, DNS) to allocate addresses from. Creating a VPC on the
   front door pushes it to every peer, and registering a peer pushes all
-  existing VPCs to it. VPC *deletes* are not replicated yet.
+  existing VPCs to it. Deleting a VPC or one of its subnets is replicated too,
+  so a peer does not keep serving a network that no longer exists.
 * Asking for a network a node does not know is an **error**, not a silent
   fallback to `default`. (It used to attach the VM to `vm-default` with an
   address from a different subnet.)
@@ -88,6 +93,11 @@ laptop-b  :8081  /opt/vmlet/data-b  firecracker-vm-b@
   handshake; detach → 100 % loss to 1.1.1.1; re-attach → 2/2. So a VPC still has
   no internet until it gets a floating IP, on every node.
 * Automatic placement (no `node_id`) chose the emptier node.
+* Gateway HA: both VPCs have an `HA_Chassis_Group`, their external router ports
+  reference it, and no router carries `options:chassis`. Floating IPs on both
+  nodes still answered inbound pings and completed an SSH handshake.
+* Spread placement: three VMs with the same `spread_group` landed two on B and
+  one on A (balanced for two nodes), then were deleted.
 * After restarting both services the VM was still running on B, the proxy and
   console still worked, and A never tried to boot a second copy.
 
@@ -97,12 +107,15 @@ OVS instances in separate network namespaces).
 
 ## Not done yet
 
-* **Gateway HA.** The VPC gateway router is still pinned to one chassis with
-  `options:chassis` (`internal/ovn/uplink.go`). Multi-node failover needs an
-  `HA_Chassis_Group` with `gateway_chassis` on the external router port. There
-  is no point testing that with a single chassis.
+* **Gateway failover is untested across real chassis.** The HA group is built
+  and referenced, and a one-member group works (verified live), but both laptop
+  processes share one OVN chassis. Proving OVN actually moves the gateway needs
+  a second host — deliberately not done here because production nodes were off
+  limits.
 * **Live migration** between cluster nodes uses the existing
   `internal/migration` transport; it is not wired into placement.
-* VPC deletes are not replicated to peers.
+* Spread placement counts the VMs this front door knows about (local VMs plus
+  shadow records for remote ones). A VM created directly on a peer, bypassing
+  the front door, is invisible to the next placement decision.
 * `GET /vms` fetches remote VMs from their owners, so a cluster with many
   remote VMs makes one HTTP call per remote VM per list.

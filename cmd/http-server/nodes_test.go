@@ -1,7 +1,10 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,5 +165,95 @@ func TestOwnsVMTreatsLegacyRecordsAsLocal(t *testing.T) {
 	}
 	if s.ownsVM(&models.MicroVMInstance{NodeID: "laptop-b"}) {
 		t.Error("a VM owned by laptop-b was claimed by laptop-a")
+	}
+}
+
+// A spread group fills nodes one VM at a time. The assertion is against the
+// front door's own records (local VMs plus shadow records for remote ones),
+// which is exactly what placement counts.
+func TestChoosePlacementForSpreadsGroup(t *testing.T) {
+	s := newTestServer(t)
+	peer := &storage.NodeRecord{
+		ID: "laptop-b", Endpoint: "http://127.0.0.1:8081", LastSeen: time.Now(),
+	}
+	if err := s.vmStateStorage.UpsertNode(peer); err != nil {
+		t.Fatalf("upsert peer: %v", err)
+	}
+
+	// One member already on the local node, none on the peer: the peer must win
+	// even though it is not the emptiest node, because spread dominates load.
+	local := &models.MicroVMInstance{ID: "local-1", NodeID: "laptop-a"}
+	local.Metadata.Labels = map[string]string{"spread_group": "g1"}
+	if err := s.vmStateStorage.SaveVM(local); err != nil {
+		t.Fatalf("save local VM: %v", err)
+	}
+
+	node, err := s.choosePlacementFor("", "g1", 1, 512, 1024)
+	if err != nil {
+		t.Fatalf("choosePlacementFor: %v", err)
+	}
+	if node == nil || node.ID != "laptop-b" {
+		t.Fatalf("got %+v, want laptop-b (it has no member of the group)", node)
+	}
+
+	// Two members on the peer and one here: the local node now has fewer.
+	for _, id := range []string{"remote-1", "remote-2"} {
+		vm := &models.MicroVMInstance{ID: id, NodeID: "laptop-b"}
+		vm.Metadata.Labels = map[string]string{"spread_group": "g1"}
+		if err := s.vmStateStorage.SaveVM(vm); err != nil {
+			t.Fatalf("save shadow %s: %v", id, err)
+		}
+	}
+	node, err = s.choosePlacementFor("", "g1", 1, 512, 1024)
+	if err != nil {
+		t.Fatalf("choosePlacementFor after spread: %v", err)
+	}
+	if node != nil {
+		t.Errorf("got %+v, want local node (one member here versus two on the peer)", node)
+	}
+}
+
+func TestSpreadGroupCountsIgnoresOtherGroups(t *testing.T) {
+	s := newTestServer(t)
+	a := &models.MicroVMInstance{ID: "a", NodeID: "laptop-a"}
+	a.Metadata.Labels = map[string]string{"spread_group": "g1"}
+	b := &models.MicroVMInstance{ID: "b", NodeID: "laptop-b"}
+	b.Metadata.Labels = map[string]string{"spread_group": "g2"}
+	for _, vm := range []*models.MicroVMInstance{a, b} {
+		if err := s.vmStateStorage.SaveVM(vm); err != nil {
+			t.Fatalf("save %s: %v", vm.ID, err)
+		}
+	}
+	counts := s.spreadGroupCounts("g1")
+	if counts["laptop-a"] != 1 || counts["laptop-b"] != 0 {
+		t.Errorf("counts = %v, want laptop-a=1 laptop-b=0", counts)
+	}
+}
+
+// A VPC deleted on the node that owns it must disappear from peers too.
+func TestReplicateNetworkDeleteToPeers(t *testing.T) {
+	s := newTestServer(t)
+
+	var mu sync.Mutex
+	var gotMethod, gotPath string
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotMethod, gotPath = r.Method, r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer peer.Close()
+
+	rec := &storage.NodeRecord{ID: "laptop-b", Endpoint: peer.URL, LastSeen: time.Now()}
+	if err := s.vmStateStorage.UpsertNode(rec); err != nil {
+		t.Fatalf("upsert peer: %v", err)
+	}
+
+	s.replicateNetworkDeleteToPeers("net-42")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotMethod != http.MethodDelete || gotPath != "/networks/net-42" {
+		t.Errorf("peer saw %s %s, want DELETE /networks/net-42", gotMethod, gotPath)
 	}
 }

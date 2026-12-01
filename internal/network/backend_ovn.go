@@ -462,12 +462,30 @@ func (b *OVNBackend) ensureUplinkFor(ctx context.Context, network string) error 
 			ExternalCIDREnvVar, ExternalGatewayVar, ProviderBridgeEnvVar)
 	}
 
-	chassis := strings.TrimSpace(os.Getenv(GatewayChassisEnvVar))
-	if chassis == "" {
-		chassis = localChassisName()
+	chassisList := strings.TrimSpace(os.Getenv(GatewayChassisEnvVar))
+	if chassisList == "" {
+		chassisList = localChassisName()
 	}
-	if chassis == "" {
+	if chassisList == "" {
 		return fmt.Errorf("network: cannot determine the gateway chassis; set %s", GatewayChassisEnvVar)
+	}
+	// A comma-separated list is the HA set, in failover order. One name is the
+	// single-chassis case and still goes through the same HA group, so adding a
+	// node later only changes configuration, never the topology.
+	var gateways []ovn.GatewayChassisSpec
+	for i, name := range strings.Split(chassisList, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		priority := 100 - i*10
+		if priority < 1 {
+			priority = 1
+		}
+		gateways = append(gateways, ovn.GatewayChassisSpec{Name: name, Priority: priority})
+	}
+	if len(gateways) == 0 {
+		return fmt.Errorf("network: %s contains no chassis name", GatewayChassisEnvVar)
 	}
 
 	// Each network needs its own address on the provider segment. Sharing one
@@ -483,7 +501,7 @@ func (b *OVNBackend) ensureUplinkFor(ctx context.Context, network string) error 
 			RouterIP:       routerIP,
 			RouterMAC:      routerMAC,
 			GatewayIP:      gateway,
-			Chassis:        chassis,
+			Gateways:       gateways,
 		})
 	})
 }

@@ -562,6 +562,11 @@ type CreateVMRequest struct {
 	// node, where everything is local anyway.
 	NodeID string `json:"node_id,omitempty"`
 
+	// SpreadGroup asks placement to put this VM on the node with the fewest
+	// VMs carrying the same group, so a set of N VMs lands on N nodes when the
+	// cluster has them. Empty keeps the default least-allocated placement.
+	SpreadGroup string `json:"spread_group,omitempty"`
+
 	// Legacy fields for backward compatibility
 	VCPUs     uint32 `json:"vcpus,omitempty"`
 	MemoryMB  uint32 `json:"memory_mb,omitempty"`
@@ -2072,6 +2077,13 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The spread group is persisted with the VM because placement counts the
+	// group on later creates; a front door keeps a shadow copy of remote VMs,
+	// so the count covers the whole cluster as seen from here.
+	if req.SpreadGroup != "" {
+		microvm.Metadata.Labels["spread_group"] = req.SpreadGroup
+	}
+
 	// Auto-enable vsock for SQL Server images (for firewall management via host)
 	if strings.HasPrefix(imageID, "sql-server-") {
 		microvm.Vsock = &models.VsockConfig{
@@ -2154,13 +2166,13 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 	// another node wins, this process never owns the VM at all. A forwarded
 	// request skips this so the owning node always serves its own create.
 	if r.Header.Get(forwardedHeader) == "" {
-		node, err := s.choosePlacementNode(req.NodeID, vcpus, memoryMB, storageMB)
+		node, err := s.choosePlacementFor(req.NodeID, req.SpreadGroup, vcpus, memoryMB, storageMB)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		if node != nil {
-			s.proxyCreateToNode(w, r, node, bodyBytes)
+			s.proxyCreateToNode(w, r, node, bodyBytes, req.SpreadGroup)
 			return
 		}
 	}
@@ -8639,6 +8651,11 @@ func (s *HTTPServer) deleteNetworkHandler(w http.ResponseWriter, r *http.Request
 			http.Error(w, fmt.Sprintf("failed to delete network: %v", err), http.StatusInternalServerError)
 			return
 		}
+	}
+	s.refreshOVNNetworks()
+	// A forwarded delete has already been replicated by the front door.
+	if r.Header.Get(forwardedHeader) == "" {
+		s.replicateNetworkDeleteToPeers(id)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
