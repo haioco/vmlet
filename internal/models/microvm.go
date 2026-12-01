@@ -75,6 +75,7 @@ type NetworkConfig struct {
 // NetworkInfo contains network details for a running microVM
 type NetworkInfo struct {
 	NetworkID        string         `json:"network_id,omitempty"`         // VPC/network this VM belongs to
+	SubnetID         string         `json:"subnet_id,omitempty"`          // empty selects the VPC's primary subnet
 	HasSecurityRules bool           `json:"has_security_rules,omitempty"` // whether custom rules are set
 	SecurityRules    []SecurityRule `json:"security_rules,omitempty"`     // staged custom ACL rules
 	IPAddress        string         `json:"ip_address"`

@@ -61,7 +61,7 @@ func TestSchemaInitOnFreshDatabase(t *testing.T) {
 	if err := st.SaveVM(&models.MicroVMInstance{
 		ID: "vm-1", Status: "stopped",
 		Resources: models.ResourceSpecs{VCPUs: 1, MemoryMB: 256, StorageMB: 1024},
-		Network:   models.NetworkInfo{NetworkID: "n1", MACAddress: "02:fc:00:00:00:01"},
+		Network:   models.NetworkInfo{NetworkID: "n1", SubnetID: "sn1", MACAddress: "02:fc:00:00:00:01"},
 		Metadata:  models.MicroVMMetadata{Labels: map[string]string{}},
 	}); err != nil {
 		t.Fatalf("SaveVM: %v", err)
@@ -72,5 +72,72 @@ func TestSchemaInitOnFreshDatabase(t *testing.T) {
 	}
 	if vms["vm-1"].Network.NetworkID != "n1" {
 		t.Errorf("VM network_id = %q, want n1", vms["vm-1"].Network.NetworkID)
+	}
+	if vms["vm-1"].Network.SubnetID != "sn1" {
+		t.Errorf("VM subnet_id = %q, want sn1", vms["vm-1"].Network.SubnetID)
+	}
+}
+
+// Additional subnets round-trip, are listed only under their VPC, and are
+// loaded with it (the backend needs the complete set or it would prune them).
+func TestSubnetPersistence(t *testing.T) {
+	st, err := NewSQLiteStorage(filepath.Join(t.TempDir(), "vms-state.db"))
+	if err != nil {
+		t.Fatalf("NewSQLiteStorage: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.SaveNetwork(&models.Network{
+		ID: "n1", Name: "alpha", CIDR: "10.0.0.0/24", Gateway: "10.0.0.1",
+	}); err != nil {
+		t.Fatalf("SaveNetwork: %v", err)
+	}
+	if err := st.SaveSubnet(&models.Subnet{
+		ID: "sn1", NetworkID: "n1", Name: "backend", CIDR: "10.91.0.0/24",
+		Gateway: "10.91.0.1", DNSServers: []string{"9.9.9.9"},
+	}); err != nil {
+		t.Fatalf("SaveSubnet: %v", err)
+	}
+	if err := st.SaveNetwork(&models.Network{
+		ID: "other", Name: "beta", CIDR: "10.92.0.0/24", Gateway: "10.92.0.1",
+	}); err != nil {
+		t.Fatalf("SaveNetwork(other): %v", err)
+	}
+	if err := st.SaveSubnet(&models.Subnet{
+		ID: "sn2", NetworkID: "other", Name: "elsewhere", CIDR: "10.92.0.0/24",
+	}); err != nil {
+		t.Fatalf("SaveSubnet(other): %v", err)
+	}
+
+	subs, err := st.LoadSubnets("n1")
+	if err != nil {
+		t.Fatalf("LoadSubnets: %v", err)
+	}
+	if len(subs) != 1 || subs[0].ID != "sn1" || subs[0].DNSServers[0] != "9.9.9.9" {
+		t.Fatalf("subnets = %+v", subs)
+	}
+
+	nets, err := st.LoadAllNetworksWithSubnets()
+	if err != nil {
+		t.Fatalf("LoadAllNetworksWithSubnets: %v", err)
+	}
+	if len(nets) != 2 {
+		t.Fatalf("networks = %d, want 2", len(nets))
+	}
+	for _, n := range nets {
+		if n.ID == "n1" && (len(n.Subnets) != 1 || n.Subnets[0].CIDR != "10.91.0.0/24") {
+			t.Fatalf("n1 = %+v", n)
+		}
+		if n.ID == "other" && (len(n.Subnets) != 1 || n.Subnets[0].ID != "sn2") {
+			t.Fatalf("other = %+v", n)
+		}
+	}
+
+	// Deleting the VPC deletes its subnets so a recreated VPC starts clean.
+	if err := st.DeleteNetwork("n1"); err != nil {
+		t.Fatalf("DeleteNetwork: %v", err)
+	}
+	if subs, err := st.LoadSubnets("n1"); err != nil || len(subs) != 0 {
+		t.Errorf("subnets after network delete = %+v, err %v", subs, err)
 	}
 }

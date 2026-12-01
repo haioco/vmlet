@@ -299,6 +299,17 @@ adheres to [Semantic Versioning](docs/VERSIONING.md).
   are no longer marked stopped by the local status sync, are removed by a
   proxied delete or an owner 404, and are never cached as if they were local.
 
+- Multiple subnets per VPC. A VPC can now carry more than one IPv4 subnet
+  alongside its primary range: `POST /networks/{id}/subnets` validates the CIDR
+  (inside the VPC, no overlap with the primary range, its siblings or any other
+  VPC, gateway must be the first usable address) and creates a VM switch, a
+  gateway router port and DHCP options for it. A VM joins a subnet by setting
+  `subnet_id` in its network block; omit it for the primary range. Subnets are
+  persisted, replicated to peer nodes, and cascade-deleted with their VPC.
+- Floating IPs now refuse an external address another VM already holds, with
+  `409 Conflict` rather than a second DNAT row for the same address. Two rows
+  for one external IP silently split inbound traffic between the two guests.
+
 ## [Unreleased]
 
 ### Added

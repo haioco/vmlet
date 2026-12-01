@@ -116,9 +116,9 @@ func dhcpOptions(spec DHCPSpec) (map[string]string, error) {
 // reservation per VM. VMs whose network is not described are dropped, so a
 // stale VM record cannot introduce a bogus subnet.
 func DHCPSpecsFromState(networks []NetworkDefinition, vms []VMDefinition) []DHCPSpec {
-	byNetwork := make(map[string][]VMDefinition, len(networks))
+	bySwitch := make(map[string][]VMDefinition, len(networks))
 	for _, vm := range vms {
-		byNetwork[vm.Network] = append(byNetwork[vm.Network], vm)
+		bySwitch[VMSwitchNameForSubnet(vm.Network, vm.SubnetID)] = append(bySwitch[VMSwitchNameForSubnet(vm.Network, vm.SubnetID)], vm)
 	}
 
 	specs := make([]DHCPSpec, 0, len(networks))
@@ -127,14 +127,15 @@ func DHCPSpecsFromState(networks []NetworkDefinition, vms []VMDefinition) []DHCP
 			continue
 		}
 
+		sw := VMSwitchNameForSubnet(net.Name, net.SubnetID)
 		spec := DHCPSpec{
-			Switch:     GatewaySwitchName(net.Name),
+			Switch:     sw,
 			CIDR:       net.CIDR,
 			Gateway:    net.GatewayIP,
 			DNSServers: net.DNSServers,
 		}
 
-		for _, vm := range byNetwork[net.Name] {
+		for _, vm := range bySwitch[sw] {
 			spec.Reservations = append(spec.Reservations, DHCPReservation{
 				PortName: ovnPortName(vm.ID),
 				MAC:      vm.MAC,

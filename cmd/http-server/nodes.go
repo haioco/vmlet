@@ -733,7 +733,7 @@ func (s *HTTPServer) syncNetworksToNode(node *storage.NodeRecord) {
 	if s.vmStateStorage == nil || node == nil {
 		return
 	}
-	nets, err := s.vmStateStorage.LoadAllNetworks()
+	nets, err := s.vmStateStorage.LoadAllNetworksWithSubnets()
 	if err != nil {
 		log.Printf("nodes: cannot load networks for %s: %v", node.ID, err)
 		return
@@ -741,6 +741,12 @@ func (s *HTTPServer) syncNetworksToNode(node *storage.NodeRecord) {
 	for _, nw := range nets {
 		if err := s.pushNetworkToNode(node, nw); err != nil {
 			log.Printf("nodes: cannot sync network %s to %s: %v", nw.Name, node.ID, err)
+			continue
+		}
+		for i := range nw.Subnets {
+			if err := s.pushSubnetToNode(node, nw.ID, &nw.Subnets[i]); err != nil {
+				log.Printf("nodes: cannot sync subnet %s to %s: %v", nw.Subnets[i].Name, node.ID, err)
+			}
 		}
 	}
 }

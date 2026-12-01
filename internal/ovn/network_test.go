@@ -291,3 +291,71 @@ func TestReconcileTopology_TwoNetworksAreRouted(t *testing.T) {
 		t.Fatalf("second reconcile changed state: %+v", second)
 	}
 }
+
+// Two subnets in one VPC share a router and its gateway switch, but each has
+// its own L2 segment and its own directly-connected router port.
+func TestTopologyFromNetworks_MultipleSubnets(t *testing.T) {
+	topology := TopologyFromNetworks([]NetworkDefinition{
+		{Name: "alpha", CIDR: "10.0.0.0/24", GatewayIP: "10.0.0.1"},
+		{Name: "alpha", SubnetID: "backend", CIDR: "10.91.0.0/24", GatewayIP: "10.91.0.1"},
+	})
+
+	if len(topology.Routers) != 1 {
+		t.Fatalf("routers = %d, want one shared VPC router", len(topology.Routers))
+	}
+	if got := len(topology.Routers[0].Ports); got != 2 {
+		t.Fatalf("router ports = %d, want 2 (one per subnet)", got)
+	}
+	if topology.Routers[0].Ports[0].Name != GatewayRouterPortName("alpha") {
+		t.Errorf("primary router port = %q", topology.Routers[0].Ports[0].Name)
+	}
+	if want := GatewayRouterPortNameForSubnet("alpha", "backend"); topology.Routers[0].Ports[1].Name != want {
+		t.Errorf("subnet router port = %q, want %q", topology.Routers[0].Ports[1].Name, want)
+	}
+
+	switches := map[string]LogicalSwitchSpec{}
+	for _, sw := range topology.Switches {
+		switches[sw.Name] = sw
+	}
+	if len(switches) != 3 {
+		t.Fatalf("switches = %d, want gateway + two VM switches", len(switches))
+	}
+	if _, ok := switches[VMSwitchName("alpha")]; !ok {
+		t.Errorf("primary VM switch missing")
+	}
+	if _, ok := switches[VMSwitchNameForSubnet("alpha", "backend")]; !ok {
+		t.Errorf("subnet VM switch missing")
+	}
+	if _, ok := switches[GatewaySwitchName("alpha")]; !ok {
+		t.Errorf("shared gateway switch missing")
+	}
+}
+
+// A VM on a secondary subnet is placed on that subnet's switch, not the
+// primary one.
+func TestTopologyFromVMState_PlacesVMsOnTheirSubnet(t *testing.T) {
+	topology := TopologyFromVMState(
+		[]NetworkDefinition{
+			{Name: "alpha", CIDR: "10.0.0.0/24", GatewayIP: "10.0.0.1"},
+			{Name: "alpha", SubnetID: "backend", CIDR: "10.91.0.0/24", GatewayIP: "10.91.0.1"},
+		},
+		[]VMDefinition{{ID: "vm-b", Network: "alpha", SubnetID: "backend", MAC: "02:fc:00:00:00:0b", IP: "10.91.0.10"}},
+	)
+
+	for _, sw := range topology.Switches {
+		if sw.Name != VMSwitchNameForSubnet("alpha", "backend") {
+			continue
+		}
+		found := false
+		for _, port := range sw.Ports {
+			if port.Name == ovnPortName("vm-b") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("vm-b not on its subnet switch; ports = %+v", sw.Ports)
+		}
+		return
+	}
+	t.Fatal("subnet VM switch not found")
+}

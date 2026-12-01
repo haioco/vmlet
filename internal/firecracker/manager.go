@@ -489,6 +489,9 @@ func (m *Manager) CreateMicroVM(ctx context.Context, microvm *models.MicroVMInst
 			if err := m.CheckNetworkMode(models.NetworkModeOVN); err != nil {
 				return err
 			}
+			// The subnet selection must be in place before allocation: the
+			// allocator reads it to pick the segment, DHCP range and switch.
+			m.ovnNetwork.SetVMSubnet(microvm.ID, microvm.Network.SubnetID)
 			if staticIP != "" {
 				m.ovnNetwork.SetStaticIP(microvm.ID, staticIP)
 			}
@@ -1158,6 +1161,13 @@ bootCheck:
 func (m *Manager) StartMicroVM(ctx context.Context, microvm *models.MicroVMInstance) error {
 	if microvm == nil {
 		return fmt.Errorf("microvm cannot be nil")
+	}
+
+	// Keep the OVN allocator's subnet selection in sync with the persisted VM:
+	// a restart empties the in-process cache, and reallocating later must not
+	// silently move the guest back to the primary subnet.
+	if m.ovnNetwork != nil && microvm.Network.AssignmentMethod == models.NetworkModeOVN {
+		m.ovnNetwork.SetVMSubnet(microvm.ID, microvm.Network.SubnetID)
 	}
 
 	// If already running, just refresh status and return

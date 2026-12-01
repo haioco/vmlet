@@ -320,3 +320,26 @@ func TestUplinkAddressForIsDeterministicAndDistinct(t *testing.T) {
 		t.Errorf("two networks share an external address and MAC: %s %s", ipA1, macA1)
 	}
 }
+
+// An external address can only translate to one guest. Installing a second
+// dnat_and_snat row for it doesn't fail in OVN; it just makes both guests
+// intermittently unreachable, which is why attach must refuse it up front.
+func TestFloatingIPConflict(t *testing.T) {
+	rows := []ovn.NAT{
+		{ExternalIP: "10.130.146.247", LogicalIP: "10.90.0.8", Type: ovn.NATTypeDNATAndSNAT,
+			ExternalIDs: map[string]string{"vmlet-vm": "other-vm"}},
+		{ExternalIP: "10.130.146.247", LogicalIP: "10.90.0.20", Type: ovn.NATTypeSNAT},
+		{ExternalIP: "10.130.146.248", LogicalIP: "10.90.0.9", Type: ovn.NATTypeDNATAndSNAT,
+			ExternalIDs: map[string]string{"vmlet-vm": "vm-1"}},
+	}
+
+	if owner, conflict := floatingIPConflict(rows, "10.130.146.247", "vm-1"); !conflict || owner != "10.90.0.8" {
+		t.Errorf("a row owned by another VM must conflict, got owner=%q conflict=%v", owner, conflict)
+	}
+	if _, conflict := floatingIPConflict(rows, "10.130.146.248", "vm-1"); conflict {
+		t.Error("a row owned by the same VM must not conflict; that is how a changed address is re-attached")
+	}
+	if _, conflict := floatingIPConflict(rows, "10.130.146.249", "vm-1"); conflict {
+		t.Error("a free address must not conflict")
+	}
+}

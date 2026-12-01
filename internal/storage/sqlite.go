@@ -136,8 +136,30 @@ func (s *SQLiteStorage) initSchema() error {
 		return fmt.Errorf("failed to create networks table: %w", err)
 	}
 
-	// Add network_id to vms if missing (schema migration)
+	// Additional subnets inside a VPC. The network row itself is the primary
+	// subnet, so no row is needed for existing networks.
+	_, err = s.db.Exec(`
+	CREATE TABLE IF NOT EXISTS subnets (
+		id TEXT PRIMARY KEY,
+		network_id TEXT NOT NULL,
+		name TEXT NOT NULL,
+		cidr TEXT NOT NULL,
+		gateway TEXT NOT NULL,
+		dns_servers TEXT,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		FOREIGN KEY (network_id) REFERENCES networks(id) ON DELETE CASCADE
+	)`)
+	if err != nil {
+		return fmt.Errorf("failed to create subnets table: %w", err)
+	}
+	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_subnets_network_id ON subnets(network_id)`)
+	if err != nil {
+		return fmt.Errorf("failed to create subnet network index: %w", err)
+	}
+
+	// Add network and subnet placement to vms if missing (schema migrations).
 	_, _ = s.db.Exec(`ALTER TABLE vms ADD COLUMN network_id TEXT`)
+	_, _ = s.db.Exec(`ALTER TABLE vms ADD COLUMN subnet_id TEXT`)
 
 	// Custom security-group rules per VM
 	_, err = s.db.Exec(`
@@ -203,8 +225,8 @@ func (s *SQLiteStorage) SaveVM(vm *models.MicroVMInstance) error {
 		ipv6_prefix_length, ipv4_nat, ipv4_nat_address, assignment_method,
 		ssh_port, public_key, tap_device, bridge_name, bandwidth_ingress,
 		bandwidth_egress, customer_id, auto_start, created_at, last_activity,
-		traffic_ingress_bytes, traffic_egress_bytes, network_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		traffic_ingress_bytes, traffic_egress_bytes, network_id, subnet_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		vm.ID, vm.NodeID, vm.Status, vm.Resources.VCPUs, vm.Resources.MemoryMB,
 		vm.Resources.StorageMB, vm.Storage.Type, vm.Metadata.Labels["image_id"],
 		vm.Metadata.Labels["image_name"], vm.Network.MACAddress, vm.Network.IPAddress,
@@ -214,7 +236,7 @@ func (s *SQLiteStorage) SaveVM(vm *models.MicroVMInstance) error {
 		vm.Network.BridgeName, vm.Network.BandwidthIngress, vm.Network.BandwidthEgress,
 		vm.Metadata.CustomerID, vm.Metadata.AutoStart, vm.Metadata.CreatedAt,
 		vm.Metadata.LastActivity, vm.TrafficIngressBytes, vm.TrafficEgressBytes,
-		vm.Network.NetworkID)
+		vm.Network.NetworkID, vm.Network.SubnetID)
 
 	if err != nil {
 		tx.Rollback()
@@ -269,13 +291,13 @@ func (s *SQLiteStorage) LoadVM(vmID string) (*models.MicroVMInstance, error) {
 	       ipv6_prefix_length, ipv4_nat, ipv4_nat_address, assignment_method,
 	       ssh_port, public_key, tap_device, bridge_name, bandwidth_ingress,
 	       bandwidth_egress, customer_id, auto_start, created_at, last_activity,
-	       traffic_ingress_bytes, traffic_egress_bytes, network_id
+	       traffic_ingress_bytes, traffic_egress_bytes, network_id, subnet_id
 	FROM vms WHERE id = ?`, vmID)
 
 	var vm models.MicroVMInstance
 	var imageID, imageName, createdAt, lastActivity sql.NullString
 	var ipv4NAT sql.NullBool
-	var networkID sql.NullString
+	var networkID, subnetID sql.NullString
 
 	err := row.Scan(
 		&vm.ID, &vm.NodeID, &vm.Status, &vm.Resources.VCPUs, &vm.Resources.MemoryMB,
@@ -286,7 +308,7 @@ func (s *SQLiteStorage) LoadVM(vmID string) (*models.MicroVMInstance, error) {
 		&vm.Network.PublicKey, &vm.Network.TAPDevice, &vm.Network.BridgeName,
 		&vm.Network.BandwidthIngress, &vm.Network.BandwidthEgress, &vm.Metadata.CustomerID,
 		&vm.Metadata.AutoStart, &createdAt, &lastActivity, &vm.TrafficIngressBytes,
-		&vm.TrafficEgressBytes, &networkID)
+		&vm.TrafficEgressBytes, &networkID, &subnetID)
 
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -356,6 +378,9 @@ func (s *SQLiteStorage) LoadVM(vmID string) (*models.MicroVMInstance, error) {
 	vm.Network.IPv4NAT = ipv4NAT.Bool
 	if networkID.Valid {
 		vm.Network.NetworkID = networkID.String
+	}
+	if subnetID.Valid {
+		vm.Network.SubnetID = subnetID.String
 	}
 
 	return &vm, nil
@@ -533,13 +558,20 @@ func (s *SQLiteStorage) LoadAllNetworks() ([]*models.Network, error) {
 	return out, nil
 }
 
-// DeleteNetwork removes a network by ID.
+// DeleteNetwork removes a network and its additional subnets by ID.
 func (s *SQLiteStorage) DeleteNetwork(id string) error {
-	_, err := s.db.Exec(`DELETE FROM networks WHERE id = ?`, id)
+	tx, err := s.db.Begin()
 	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM subnets WHERE network_id = ?`, id); err == nil {
+		_, err = tx.Exec(`DELETE FROM networks WHERE id = ?`, id)
+	}
+	if err != nil {
+		tx.Rollback()
 		return fmt.Errorf("failed to delete network: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // scanNetwork reads a Network from a row scanner.

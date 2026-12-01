@@ -12,6 +12,15 @@ func VMSwitchName(networkName string) string {
 	return sanitize("vm-" + networkName)
 }
 
+// VMSwitchNameForSubnet returns the switch for one subnet. Empty selects the
+// primary subnet and preserves the original single-subnet names.
+func VMSwitchNameForSubnet(networkName, subnetID string) string {
+	if subnetID == "" {
+		return VMSwitchName(networkName)
+	}
+	return sanitize(VMSwitchName(networkName) + "-s-" + subnetID)
+}
+
 // GatewaySwitchName is the logical switch that terminates a network's subnet,
 // holding the router port and (later) the NAT/floating-IP connections.
 func GatewaySwitchName(networkName string) string {
@@ -22,6 +31,15 @@ func GatewaySwitchName(networkName string) string {
 // gateway switch; it is the network's default gateway.
 func GatewayRouterPortName(networkName string) string {
 	return sanitize("lrp-" + networkName)
+}
+
+// GatewayRouterPortNameForSubnet returns the directly-connected router port
+// for a subnet. All subnet ports belong to the same VPC router.
+func GatewayRouterPortNameForSubnet(networkName, subnetID string) string {
+	if subnetID == "" {
+		return GatewayRouterPortName(networkName)
+	}
+	return sanitize(GatewayRouterPortName(networkName) + "-s-" + subnetID)
 }
 
 // GatewayRouterName is the logical router that interconnects all networks.
@@ -78,6 +96,9 @@ func sanitize(name string) string {
 type NetworkDefinition struct {
 	// Name is the vmlet network name (e.g. "customer-3").
 	Name string
+	// SubnetID is empty for the network's primary subnet. Multiple definitions
+	// with the same Name describe additional subnets on one logical router.
+	SubnetID string
 	// CIDR is the network subnet in CIDR notation (e.g. "10.0.0.0/24").
 	CIDR string
 	// GatewayIP is the router port address for this subnet (e.g. "10.0.0.1").
@@ -90,9 +111,10 @@ type NetworkDefinition struct {
 type VMDefinition struct {
 	ID string
 	// Network is the vmlet network name the VM belongs to.
-	Network string
-	MAC     string
-	IP      string
+	Network  string
+	SubnetID string
+	MAC      string
+	IP       string
 }
 
 // TopologyFromNetworks derives the desired OVN logical topology from vmlet's
@@ -116,6 +138,8 @@ func PruneEnabled() bool {
 func TopologyFromNetworks(networks []NetworkDefinition) Topology {
 	switches := make([]LogicalSwitchSpec, 0, len(networks)*2)
 	routers := make([]LogicalRouterSpec, 0, len(networks))
+	routerIndex := make(map[string]int)
+	gatewaySwitches := make(map[string]bool)
 
 	for _, net := range networks {
 		if net.Name == "" {
@@ -124,69 +148,71 @@ func TopologyFromNetworks(networks []NetworkDefinition) Topology {
 
 		gwSwitch := GatewaySwitchName(net.Name)
 		routerName := GatewayRouterName(net.Name)
-		lrpName := GatewayRouterPortName(net.Name)
+		lrpName := GatewayRouterPortNameForSubnet(net.Name, net.SubnetID)
 		lrpAddress := gatewayAddress(net.GatewayIP)
 
-		// The gateway switch is the network's *external* side: it carries the
-		// provider uplink and the NAT/floating-IP connections. It must not hold
-		// the subnet's gateway — see the VM switch below.
-		switches = append(switches, LogicalSwitchSpec{
-			Name: gwSwitch,
-			ExternalIDs: map[string]string{
-				"vmlet-managed": "true",
-				"vmlet-network": net.Name,
-				"vmlet-role":    "gateway",
-			},
-		})
+		// One external gateway switch is shared by every subnet in the VPC.
+		if !gatewaySwitches[gwSwitch] {
+			gatewaySwitches[gwSwitch] = true
+			switches = append(switches, LogicalSwitchSpec{
+				Name: gwSwitch,
+				ExternalIDs: map[string]string{
+					"vmlet-managed": "true",
+					"vmlet-network": net.Name,
+					"vmlet-role":    "gateway",
+				},
+			})
+		}
 
-		// The subnet's default gateway lives on the VM switch, because that is
-		// the segment the VMs and their DHCP reservation are on. Putting it on
-		// the gateway switch (as this used to) leaves the gateway one hop away
-		// from the guests with no L2 path to it, so the subnet can never route.
-		//
-		// A router-typed switch port takes the literal address "router" and
-		// names its peer Logical_Router_Port in options.router-port; both sides
-		// are created here so the reference can never dangle.
+		// Each subnet gets its own L2 segment and a directly-connected port on
+		// the VPC router. Directly-connected routes need no static route rows.
 		switches = append(switches, LogicalSwitchSpec{
-			Name: VMSwitchName(net.Name),
+			Name: VMSwitchNameForSubnet(net.Name, net.SubnetID),
 			ExternalIDs: map[string]string{
 				"vmlet-managed": "true",
 				"vmlet-network": net.Name,
+				"vmlet-subnet":  net.SubnetID,
 				"vmlet-role":    "vm",
 			},
 			Ports: []LogicalPortSpec{
 				{
-					Name:      lspNameForVMSwitchRouterPort(net.Name),
+					Name:      lspNameForVMSwitchRouterPort(net.Name, net.SubnetID),
 					Type:      PortTypeRouter,
 					Addresses: []string{PortAddressRouter},
 					Options:   map[string]string{"router-port": lrpName},
 					ExternalIDs: map[string]string{
 						"vmlet-managed": "true",
 						"vmlet-network": net.Name,
+						"vmlet-subnet":  net.SubnetID,
 						"vmlet-role":    "gateway",
 					},
 				},
 			},
 		})
 
+		port := LogicalRouterPortSpec{
+			Name:     lrpName,
+			Networks: []string{lrpAddress},
+			MAC:      GatewayRouterMAC,
+			ExternalIDs: map[string]string{
+				"vmlet-managed": "true",
+				"vmlet-network": net.Name,
+				"vmlet-subnet":  net.SubnetID,
+				"vmlet-role":    "gateway",
+			},
+		}
+		if i, ok := routerIndex[routerName]; ok {
+			routers[i].Ports = append(routers[i].Ports, port)
+			continue
+		}
+		routerIndex[routerName] = len(routers)
 		routers = append(routers, LogicalRouterSpec{
 			Name: routerName,
 			ExternalIDs: map[string]string{
 				"vmlet-managed": "true",
 				"vmlet-network": net.Name,
 			},
-			Ports: []LogicalRouterPortSpec{
-				{
-					Name:     lrpName,
-					Networks: []string{lrpAddress},
-					MAC:      GatewayRouterMAC,
-					ExternalIDs: map[string]string{
-						"vmlet-managed": "true",
-						"vmlet-network": net.Name,
-						"vmlet-role":    "gateway",
-					},
-				},
-			},
+			Ports: []LogicalRouterPortSpec{port},
 		})
 	}
 
@@ -200,8 +226,12 @@ const PortAddressRouter = "router"
 
 // lspNameForVMSwitchRouterPort is the name of the switch-side half of a
 // network's gateway, which lives on the VM switch.
-func lspNameForVMSwitchRouterPort(networkName string) string {
-	return sanitize("lsp-" + networkName + "-gw")
+func lspNameForVMSwitchRouterPort(networkName, subnetID string) string {
+	name := "lsp-" + networkName + "-gw"
+	if subnetID != "" {
+		name += "-s-" + subnetID
+	}
+	return sanitize(name)
 }
 
 // gatewayAddress normalises a configured router-port address into the form
@@ -249,7 +279,7 @@ func TopologyFromVMState(networks []NetworkDefinition, vms []VMDefinition) Topol
 // vmSwitchPorts returns the logical ports a VM needs on its network's VM
 // switch. It returns ok=false when the switch is not a VM switch.
 func vmSwitchPorts(vm VMDefinition, switchName string) ([]LogicalPortSpec, bool) {
-	if VMSwitchName(vm.Network) != switchName {
+	if VMSwitchNameForSubnet(vm.Network, vm.SubnetID) != switchName {
 		return nil, false
 	}
 	addresses := make([]string, 0, 2)
@@ -266,6 +296,7 @@ func vmSwitchPorts(vm VMDefinition, switchName string) ([]LogicalPortSpec, bool)
 			"vmlet-managed": "true",
 			"vmlet-vm":      vm.ID,
 			"vmlet-network": vm.Network,
+			"vmlet-subnet":  vm.SubnetID,
 			"vmlet-role":    "vm",
 		},
 	}

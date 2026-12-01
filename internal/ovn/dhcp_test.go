@@ -329,8 +329,8 @@ func TestDHCPResolverBuildsPerSubnetRows(t *testing.T) {
 	}
 
 	alpha := specs[0]
-	if alpha.Switch != GatewaySwitchName("alpha") || alpha.CIDR != "10.0.0.0/24" {
-		t.Errorf("alpha spec = %+v, want switch %q cidr 10.0.0.0/24", alpha, GatewaySwitchName("alpha"))
+	if alpha.Switch != VMSwitchName("alpha") || alpha.CIDR != "10.0.0.0/24" {
+		t.Errorf("alpha spec = %+v, want switch %q cidr 10.0.0.0/24", alpha, VMSwitchName("alpha"))
 	}
 	if len(alpha.Reservations) != 2 {
 		t.Errorf("alpha reservations = %d, want 2", len(alpha.Reservations))
@@ -355,5 +355,30 @@ func TestDHCPSpecsFromState_IgnoresVMsOnUnknownNetworks(t *testing.T) {
 	}
 	if len(specs[0].Reservations) != 0 {
 		t.Errorf("reservations = %+v, want none", specs[0].Reservations)
+	}
+}
+
+// A VPC with two subnets must get one DHCP row per segment and each VM must be
+// reserved only on its own segment. Sharing a row would hand a guest an address
+// from the wrong subnet.
+func TestDHCPSpecsFromState_SplitsSubnets(t *testing.T) {
+	networks := []NetworkDefinition{
+		{Name: "alpha", CIDR: "10.0.0.0/24", GatewayIP: "10.0.0.1"},
+		{Name: "alpha", SubnetID: "sub-b", CIDR: "10.91.0.0/24", GatewayIP: "10.91.0.1"},
+	}
+	vms := []VMDefinition{
+		{ID: "vm-a", Network: "alpha", MAC: "02:fc:00:00:00:0a", IP: "10.0.0.10"},
+		{ID: "vm-b", Network: "alpha", SubnetID: "sub-b", MAC: "02:fc:00:00:00:0b", IP: "10.91.0.10"},
+	}
+
+	specs := DHCPSpecsFromState(networks, vms)
+	if len(specs) != 2 {
+		t.Fatalf("specs = %d, want 2", len(specs))
+	}
+	if specs[0].Switch != VMSwitchName("alpha") || len(specs[0].Reservations) != 1 || specs[0].Reservations[0].PortName != ovnPortName("vm-a") {
+		t.Errorf("primary spec = %+v", specs[0])
+	}
+	if want := VMSwitchNameForSubnet("alpha", "sub-b"); specs[1].Switch != want || len(specs[1].Reservations) != 1 || specs[1].Reservations[0].PortName != ovnPortName("vm-b") {
+		t.Errorf("subnet spec = %+v, want switch %q with vm-b only", specs[1], want)
 	}
 }

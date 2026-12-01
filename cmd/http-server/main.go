@@ -7,6 +7,7 @@ import (
 
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -581,6 +582,7 @@ type NetworkConfig struct {
 	Mode             string                  `json:"mode,omitempty"`              // Alias for AssignmentMethod (preferred)
 	AssignmentMethod string                  `json:"assignment_method,omitempty"` // Legacy field name
 	NetworkID        string                  `json:"network_id,omitempty"`        // VPC/network to attach to
+	SubnetID         string                  `json:"subnet_id,omitempty"`         // subnet within the VPC; empty = primary
 	EnableSSH        bool                    `json:"enable_ssh,omitempty"`
 	MACAddress       string                  `json:"mac_address,omitempty"` // Custom MAC address
 	IPAddress        string                  `json:"ip_address,omitempty"`  // Custom IP address
@@ -1082,7 +1084,7 @@ func main() {
 	fmt.Printf("✅ SQLite storage initialized: %s\n", dbPath)
 
 	// Wire any persisted VPCs into the OVN backend.
-	if nets, err := sqliteStorage.LoadAllNetworks(); err == nil && len(nets) > 0 {
+	if nets, err := sqliteStorage.LoadAllNetworksWithSubnets(); err == nil && len(nets) > 0 {
 		if b := server.manager.GetOVNBackend(); b != nil {
 			b.SetNetworks(toOVNNetworks(nets))
 			fmt.Printf("🌐 Loaded %d network(s) into OVN backend\n", len(nets))
@@ -1376,6 +1378,10 @@ func main() {
 	router.HandleFunc("/network-modes", server.listNetworkModesHandler).Methods("GET")
 	router.HandleFunc("/networks/{id}", server.getNetworkHandler).Methods("GET")
 	router.HandleFunc("/networks/{id}", server.deleteNetworkHandler).Methods("DELETE")
+	router.HandleFunc("/networks/{id}/subnets", server.createSubnetHandler).Methods("POST")
+	router.HandleFunc("/networks/{id}/subnets", server.listSubnetsHandler).Methods("GET")
+	router.HandleFunc("/networks/{id}/subnets/{subnet_id}", server.getSubnetHandler).Methods("GET")
+	router.HandleFunc("/networks/{id}/subnets/{subnet_id}", server.deleteSubnetHandler).Methods("DELETE")
 
 	// Port forwarding endpoints
 	router.HandleFunc("/vms/{id}/port-forward", server.attachPortForwardHandler).Methods("POST")
@@ -1954,6 +1960,7 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 		Network: models.NetworkInfo{
 			AssignmentMethod: networkMode,
 			NetworkID:        req.NetworkConfig.NetworkID,
+			SubnetID:         req.NetworkConfig.SubnetID,
 			MACAddress:       req.NetworkConfig.MACAddress, // Custom MAC from request
 			IPAddress:        req.NetworkConfig.IPAddress,  // Custom IP from request (static IP for OVN)
 			IPv6Address:      req.NetworkConfig.IPv6Address,
@@ -2846,6 +2853,8 @@ func (s *HTTPServer) reinstallVMHandler(w http.ResponseWriter, r *http.Request) 
 		},
 		Network: models.NetworkInfo{
 			AssignmentMethod: preservedNetwork.AssignmentMethod,
+			NetworkID:        preservedNetwork.NetworkID,
+			SubnetID:         preservedNetwork.SubnetID,
 			MACAddress:       preservedNetwork.MACAddress,
 			IPAddress:        preservedNetwork.IPAddress,
 			IPv6Address:      preservedNetwork.IPv6Address,
@@ -6997,6 +7006,8 @@ func (s *HTTPServer) buildVMStatusResponse(vm *models.MicroVMInstance) *VMStatus
 			StorageMB: vm.Resources.StorageMB,
 		},
 		Network: models.NetworkInfo{
+			NetworkID:        vm.Network.NetworkID,
+			SubnetID:         vm.Network.SubnetID,
 			IPAddress:        actualIP, // Use discovered IP
 			MACAddress:       vm.Network.MACAddress,
 			TAPDevice:        tapDevice, // Use refreshed TAP device info
@@ -8438,7 +8449,13 @@ func (s *HTTPServer) attachFloatingIPHandler(w http.ResponseWriter, r *http.Requ
 	}
 
 	if err := b.AttachFloatingIP(vmID, req.Address); err != nil {
-		http.Error(w, fmt.Sprintf("failed to attach floating IP: %v", err), http.StatusUnprocessableEntity)
+		// An address already held by another VM is a conflict, not a bad
+		// request: the caller asked for something valid that is unavailable.
+		status := http.StatusUnprocessableEntity
+		if errors.Is(err, network.ErrFloatingIPInUse) {
+			status = http.StatusConflict
+		}
+		http.Error(w, fmt.Sprintf("failed to attach floating IP: %v", err), status)
 		return
 	}
 
@@ -8581,7 +8598,7 @@ func (s *HTTPServer) createNetworkHandler(w http.ResponseWriter, r *http.Request
 func (s *HTTPServer) listNetworksHandler(w http.ResponseWriter, r *http.Request) {
 	var nets []*models.Network
 	if s.vmStateStorage != nil {
-		loaded, err := s.vmStateStorage.LoadAllNetworks()
+		loaded, err := s.vmStateStorage.LoadAllNetworksWithSubnets()
 		if err != nil {
 			http.Error(w, fmt.Sprintf("failed to load networks: %v", err), http.StatusInternalServerError)
 			return
@@ -8606,6 +8623,9 @@ func (s *HTTPServer) getNetworkHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "network not found", http.StatusNotFound)
 		return
+	}
+	if subnets, err := s.vmStateStorage.LoadSubnets(id); err == nil {
+		net.Subnets = subnets
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(net)
@@ -8732,12 +8752,19 @@ func (s *HTTPServer) detachPortForwardHandler(w http.ResponseWriter, r *http.Req
 func toOVNNetworks(nets []*models.Network) []*network.OVNNetwork {
 	out := make([]*network.OVNNetwork, 0, len(nets))
 	for _, n := range nets {
+		subnets := make([]network.OVNSubnet, 0, len(n.Subnets))
+		for _, s := range n.Subnets {
+			subnets = append(subnets, network.OVNSubnet{
+				ID: s.ID, Name: s.Name, CIDR: s.CIDR, Gateway: s.Gateway, DNSServers: s.DNSServers,
+			})
+		}
 		out = append(out, &network.OVNNetwork{
 			ID:         n.ID,
 			Name:       n.Name,
 			CIDR:       n.CIDR,
 			Gateway:    n.Gateway,
 			DNSServers: n.DNSServers,
+			Subnets:    subnets,
 		})
 	}
 	return out
@@ -8747,7 +8774,7 @@ func toOVNNetworks(nets []*models.Network) []*network.OVNNetwork {
 func appendNetworks(s *HTTPServer, net *models.Network) []*models.Network {
 	var nets []*models.Network
 	if s.vmStateStorage != nil {
-		loaded, err := s.vmStateStorage.LoadAllNetworks()
+		loaded, err := s.vmStateStorage.LoadAllNetworksWithSubnets()
 		if err == nil {
 			nets = loaded
 		}

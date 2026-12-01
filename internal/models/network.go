@@ -2,9 +2,9 @@ package models
 
 import "time"
 
-// Network (VPC) is a logical network: an OVN switch with a subnet. VMs
-// reference NetworkID to pick which VPC they live in. All VMs in one network
-// share the same subnet and DHCP.
+// Network (VPC) is a routed collection of subnets. Its CIDR and Gateway are
+// the primary subnet, kept for backwards compatibility; additional subnets are
+// attached to the same OVN router so their guests can reach each other.
 type Network struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
@@ -15,7 +15,20 @@ type Network struct {
 	// GCP firewall equivalent), evaluated before any per-VM rule.
 	FirewallRules []SecurityRule `json:"firewall_rules,omitempty"`
 	DNSServers    []string       `json:"dns_servers,omitempty"`
+	Subnets       []Subnet       `json:"subnets,omitempty"`
 	CreatedAt     time.Time      `json:"created_at"`
+}
+
+// Subnet is an additional address range inside a VPC. The network's own CIDR
+// is the primary subnet and is deliberately not duplicated here.
+type Subnet struct {
+	ID         string    `json:"id"`
+	NetworkID  string    `json:"network_id"`
+	Name       string    `json:"name"`
+	CIDR       string    `json:"cidr"`
+	Gateway    string    `json:"gateway"`
+	DNSServers []string  `json:"dns_servers,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // SecurityRule is one entry of a VM's security group. It maps onto an OVN ACL

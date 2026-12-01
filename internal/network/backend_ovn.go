@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net"
@@ -16,6 +17,11 @@ import (
 	"github.com/haioco/vmlet/internal/ovs"
 )
 
+// ErrFloatingIPInUse reports that an external address is already mapped to
+// another VM. An address can only answer ARP for, and translate to, one guest,
+// so silently installing a second row breaks both owners.
+var ErrFloatingIPInUse = errors.New("network: floating IP already in use")
+
 // OVNBackend is the OVN implementation of Backend. It is the piece that turns
 // the internal/ovn topology reconciler into something the vmlet lifecycle can
 // call: every VM gets a logical port on its network's switch, a DHCP
@@ -28,9 +34,23 @@ type OVNNetwork struct {
 	CIDR       string
 	Gateway    string
 	DNSServers []string
+	// Subnets are the additional subnets on this VPC's router. The primary
+	// subnet is the CIDR/Gateway above and has no ID here.
+	Subnets []OVNSubnet
 	// ExternalIP is the address VM traffic is masqueraded to for outbound
 	// internet. Empty disables SNAT for this VPC.
 	ExternalIP string
+}
+
+// OVNSubnet is one additional L2 segment on a VPC router. All subnets of a
+// network share its logical router, so they route to each other without an
+// extra hop, and all of them masquerade to the VPC's external address.
+type OVNSubnet struct {
+	ID         string
+	Name       string
+	CIDR       string
+	Gateway    string
+	DNSServers []string
 }
 
 // PortForward maps an external port on a public IP to an internal port on a VM.
@@ -51,6 +71,7 @@ type OVNBackend struct {
 	network        string
 	networks       map[string]*OVNNetwork           // network ID -> definition
 	vmNetwork      map[string]string                // vmID -> network ID
+	vmSubnet       map[string]string                // vmID -> subnet ID ("" = primary)
 	vmStaticIP     map[string]string                // vmID -> user-requested static IP
 	vmPortForwards map[string][]PortForward         // vmID -> port forwards
 	vmSecRules     map[string][]models.SecurityRule // vmID -> custom ACL rules
@@ -87,6 +108,7 @@ func NewOVNBackend(config *NetworkConfig) (Backend, error) {
 		vmAddresses:    map[string]string{},
 		networks:       map[string]*OVNNetwork{},
 		vmNetwork:      map[string]string{},
+		vmSubnet:       map[string]string{},
 		vmStaticIP:     map[string]string{},
 		vmPortForwards: map[string][]PortForward{},
 		vmSecRules:     map[string][]models.SecurityRule{},
@@ -196,6 +218,19 @@ func (b *OVNBackend) SetSecurityRules(vmID string, rules []models.SecurityRule) 
 	b.vmSecRules[vmID] = rules
 }
 
+// SetVMSubnet selects the subnet a VM is created on. Called before allocation;
+// an empty id selects the network's primary subnet. The selection is cached per
+// VM so a restart (which re-runs allocation) keeps the VM on its segment.
+func (b *OVNBackend) SetVMSubnet(vmID, subnetID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if subnetID == "" {
+		delete(b.vmSubnet, vmID)
+	} else {
+		b.vmSubnet[vmID] = subnetID
+	}
+}
+
 // SetStaticIP records a user-requested static IP for a VM. Called before
 // AllocateVMNetwork; the allocator uses it instead of auto-allocating.
 func (b *OVNBackend) SetStaticIP(vmID, ip string) {
@@ -273,25 +308,49 @@ func (b *OVNBackend) subnet() (string, string, error) {
 	return cidr, gw, err
 }
 
+// subnetByID returns one subnet definition, validating an explicit choice.
+// Empty means the primary subnet.
+func subnetByID(n *OVNNetwork, subnetID string) (OVNSubnet, error) {
+	if subnetID == "" {
+		return OVNSubnet{ID: "", CIDR: n.CIDR, Gateway: n.Gateway, DNSServers: n.DNSServers}, nil
+	}
+	for _, s := range n.Subnets {
+		if s.ID == subnetID {
+			return s, nil
+		}
+	}
+	return OVNSubnet{}, fmt.Errorf("network: subnet %q does not exist in %q", subnetID, n.Name)
+}
+
 // subnetFor returns the CIDR, gateway and DNS servers for a network ID.
 func (b *OVNBackend) networkSubnetFor(networkID string) (string, string, []string, string, error) {
+	return b.subnetForVM(networkID, "")
+}
+
+// subnetForVM is networkSubnetFor with an explicit subnet. Empty selects the
+// network's primary subnet.
+func (b *OVNBackend) subnetForVM(networkID, subnetID string) (string, string, []string, string, error) {
 	b.ensureConfig()
 	n := b.networkDef(networkID)
+	selected, err := subnetByID(n, subnetID)
+	if err != nil {
+		return "", "", nil, "", err
+	}
 	externalIP := strings.TrimSpace(n.ExternalIP)
 
 	// For the default network, fall back to the overlay config fields (which
 	// themselves fall back to the bridge fields) so existing deployments and
 	// tests that set BridgeCIDR/BridgeIP keep working, while a host running
 	// both backends can keep the two subnets disjoint.
-	cidr := strings.TrimSpace(n.CIDR)
-	if cidr == "" && networkID == "default" {
+	cidr := strings.TrimSpace(selected.CIDR)
+	if cidr == "" && networkID == "default" && subnetID == "" {
 		cidr = strings.TrimSpace(b.overlayCIDR())
 	}
 	if cidr == "" {
 		cidr = "10.0.0.0/24"
 	}
-	gateway := strings.TrimSpace(n.Gateway)
-	if gateway == "" && networkID == "default" {
+	gateway := strings.TrimSpace(selected.Gateway)
+	if gateway == "" && networkID == "default" && subnetID == "" {
 		gateway = strings.TrimSpace(b.overlayIP())
 	}
 
@@ -304,7 +363,10 @@ func (b *OVNBackend) networkSubnetFor(networkID string) (string, string, []strin
 	}
 	ones, _ := ipNet.Mask.Size()
 
-	dns := n.DNSServers
+	dns := selected.DNSServers
+	if len(dns) == 0 {
+		dns = n.DNSServers
+	}
 	if len(dns) == 0 {
 		dns = []string{"8.8.8.8", "1.1.1.1"}
 	}
@@ -485,7 +547,7 @@ func (b *OVNBackend) reconcileTopology(ctx context.Context) error {
 		nets = append(nets, b.networkDef("default"))
 	}
 
-	defs := make([]ovn.NetworkDefinition, 0, len(nets))
+	defs := make([]ovn.NetworkDefinition, 0, len(nets)*2)
 	for _, n := range nets {
 		cidr, gateway, dns, err := b.subnetFor(n.ID)
 		if err != nil {
@@ -497,6 +559,19 @@ func (b *OVNBackend) reconcileTopology(ctx context.Context) error {
 			GatewayIP:  gateway,
 			DNSServers: dns,
 		})
+		for _, s := range n.Subnets {
+			scidr, sgw, sdns, _, err := b.subnetForVM(n.ID, s.ID)
+			if err != nil {
+				return err
+			}
+			defs = append(defs, ovn.NetworkDefinition{
+				Name:       n.Name,
+				SubnetID:   s.ID,
+				CIDR:       scidr,
+				GatewayIP:  sgw,
+				DNSServers: sdns,
+			})
+		}
 	}
 
 	topology := ovn.TopologyFromNetworks(defs)
@@ -560,21 +635,26 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 		network = networkID
 	}
 
-	subnet, gateway, dns, externalIP, err := b.networkSubnetFor(networkID)
+	b.mu.RLock()
+	subnetID := b.vmSubnet[vmID]
+	b.mu.RUnlock()
+	subnet, gateway, dns, externalIP, err := b.subnetForVM(networkID, subnetID)
 	if err != nil {
 		return nil, err
 	}
+	vmSwitch := ovn.VMSwitchNameForSubnet(network, subnetID)
 
 	var ip string
 	err = b.withClient(func(c *ovn.Client) error {
 		// Port first: everything else binds to it.
-		if err := c.EnsureLogicalSwitchPort(ctx, ovn.VMSwitchName(network), ovn.LogicalPortSpec{
+		if err := c.EnsureLogicalSwitchPort(ctx, vmSwitch, ovn.LogicalPortSpec{
 			Name:      ovn.LogicalPortName(vmID),
 			Addresses: ovn.LogicalPortAddresses(macAddress, ""),
 			ExternalIDs: map[string]string{
 				"vmlet-managed": "true",
 				"vmlet-vm":      vmID,
 				"vmlet-network": network,
+				"vmlet-subnet":  subnetID,
 				"vmlet-role":    "vm",
 			},
 		}); err != nil {
@@ -590,26 +670,27 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 			// Validate before using it: an address outside the subnet, or one
 			// another VM already holds, would break this VM's connectivity or
 			// silently take over its neighbour's.
-			inUse := b.allocatedIPs(ctx, c, network)
+			inUse := b.allocatedIPs(ctx, c, network, subnetID)
 			if err := ovn.ValidateSubnetIP(subnet, gateway, staticIP, inUse); err != nil {
 				return fmt.Errorf("network: vm %s static address %s: %w", vmID, staticIP, err)
 			}
 			ip = staticIP
 		} else {
-			ip, err = ovn.AllocateSubnetIP(subnet, b.allocatedIPs(ctx, c, network))
+			ip, err = ovn.AllocateSubnetIP(subnet, b.allocatedIPs(ctx, c, network, subnetID))
 			if err != nil {
 				return err
 			}
 		}
 		// The port's addresses must carry the allocated address, not a
 		// placeholder, or OVN's port security has nothing to pin.
-		if err := c.EnsureLogicalSwitchPort(ctx, ovn.VMSwitchName(network), ovn.LogicalPortSpec{
+		if err := c.EnsureLogicalSwitchPort(ctx, vmSwitch, ovn.LogicalPortSpec{
 			Name:      ovn.LogicalPortName(vmID),
 			Addresses: ovn.LogicalPortAddresses(macAddress, ip),
 			ExternalIDs: map[string]string{
 				"vmlet-managed": "true",
 				"vmlet-vm":      vmID,
 				"vmlet-network": network,
+				"vmlet-subnet":  subnetID,
 				"vmlet-role":    "vm",
 			},
 		}); err != nil {
@@ -617,7 +698,7 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 		}
 
 		dhcpUUID, err := c.EnsureDHCPOptions(ctx, ovn.DHCPSpec{
-			Switch:     ovn.GatewaySwitchName(network),
+			Switch:     vmSwitch,
 			CIDR:       subnet,
 			Gateway:    gateway,
 			DNSServers: dns,
@@ -639,7 +720,7 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 		// allow-only and scoped to the VM's own address, so it adds no deny
 		// behaviour the bridge path does not already have.
 		for _, rule := range ovn.DefaultVMRules(ip) {
-			if err := c.EnsureACL(ctx, ovn.VMSwitchName(network), rule, vmID); err != nil {
+			if err := c.EnsureACL(ctx, vmSwitch, rule, vmID); err != nil {
 				return err
 			}
 		}
@@ -654,7 +735,7 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 			return err
 		} else {
 			for _, rule := range customRules {
-				if err := c.EnsureACL(ctx, ovn.VMSwitchName(network), rule, vmID); err != nil {
+				if err := c.EnsureACL(ctx, vmSwitch, rule, vmID); err != nil {
 					return err
 				}
 			}
@@ -665,13 +746,14 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 		// role. The whole subnet translates to the VPC's external address.
 		if externalIP != "" {
 			// The desired set must be complete: ReconcileNAT prunes every
-			// vmlet-managed NAT row that is not in it, so passing only the SNAT
-			// rule would delete every VM's floating IP.
-			if _, err := c.ReconcileNAT(ctx, b.floatingSpecs(""), []ovn.SNATRule{{
-				Router:     ovn.GatewayRouterName(network),
-				LogicalIP:  subnet,
-				ExternalIP: externalIP,
-			}}); err != nil {
+			// vmlet-managed NAT row that is not in it, so passing only this
+			// subnet's SNAT rule would delete every other subnet's row (and
+			// every VM's floating IP).
+			snat, err := b.snatRules(ctx, c, network)
+			if err != nil {
+				return err
+			}
+			if _, err := c.ReconcileNAT(ctx, b.floatingSpecs(""), snat); err != nil {
 				return err
 			}
 		}
@@ -686,6 +768,7 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 	b.vmMACs[vmID] = macAddress
 	b.vmAddresses[vmID] = ip
 	b.vmNetwork[vmID] = networkID
+	b.vmSubnet[vmID] = subnetID
 	delete(b.vmStaticIP, vmID)
 	b.mu.Unlock()
 
@@ -698,7 +781,7 @@ func (b *OVNBackend) AllocateVMNetwork(vmID, macAddress, networkID string) (*VMN
 
 // allocatedIPs returns the IPs already handed out on this network, so a new VM
 // does not get a duplicate address.
-func (b *OVNBackend) allocatedIPs(ctx context.Context, c *ovn.Client, network string) []string {
+func (b *OVNBackend) allocatedIPs(ctx context.Context, c *ovn.Client, network, subnetID string) []string {
 	ports, err := c.ListSwitchPorts(ctx)
 	if err != nil {
 		return nil
@@ -706,6 +789,12 @@ func (b *OVNBackend) allocatedIPs(ctx context.Context, c *ovn.Client, network st
 	var out []string
 	for _, port := range ports {
 		if port.ExternalIDs["vmlet-network"] != network {
+			continue
+		}
+		// Addresses are allocated per L2 segment. A VM on another subnet of
+		// the same VPC cannot collide with this one, and its address must not
+		// be counted as used here.
+		if port.ExternalIDs["vmlet-subnet"] != subnetID {
 			continue
 		}
 		out = append(out, ovn.AddressIPs(port.Addresses)...)
@@ -720,7 +809,9 @@ func (b *OVNBackend) ReleaseVMNetwork(vmID, macAddress string) error {
 	b.mu.RLock()
 	networkID := b.vmNetwork[vmID]
 	portName := b.vmPorts[vmID]
+	subnetID := b.vmSubnet[vmID]
 	b.mu.RUnlock()
+	_ = subnetID
 	if networkID == "" {
 		networkID = "default"
 	}
@@ -764,6 +855,7 @@ func (b *OVNBackend) ReleaseVMNetwork(vmID, macAddress string) error {
 	delete(b.vmAddresses, vmID)
 	delete(b.vmFloating, vmID)
 	delete(b.vmNetwork, vmID)
+	delete(b.vmSubnet, vmID)
 	delete(b.vmSecRules, vmID)
 	b.mu.Unlock()
 
@@ -974,17 +1066,39 @@ func (b *OVNBackend) AttachFloatingIP(vmID, externalIP string) error {
 		return err
 	}
 
-	// Record before reconciling. The desired set is derived from this cache,
-	// so recording afterwards would reconcile to the previous state and leave
-	// the new address unmapped - and, worse, prune the rows that already exist.
+	// Claiming the address and recording it happen under one lock, so two
+	// concurrent attaches cannot both pass the uniqueness check. The desired
+	// set is derived from this cache, so the record must also happen before
+	// reconciling: recording afterwards reconciles to the previous state and
+	// leaves the new address unmapped.
 	b.mu.Lock()
+	for otherVM, addresses := range b.vmFloating {
+		if otherVM == vmID {
+			continue
+		}
+		if _, taken := addresses[externalIP]; taken {
+			b.mu.Unlock()
+			return fmt.Errorf("%w: %s is already attached to VM %s", ErrFloatingIPInUse, externalIP, otherVM)
+		}
+	}
 	if b.vmFloating[vmID] == nil {
 		b.vmFloating[vmID] = map[string]string{}
 	}
+	previous, hadPrevious := b.vmFloating[vmID][externalIP]
 	b.vmFloating[vmID][externalIP] = internalIP
 	b.mu.Unlock()
 
-	return b.withClient(func(c *ovn.Client) error {
+	rollback := func() {
+		b.mu.Lock()
+		if hadPrevious {
+			b.vmFloating[vmID][externalIP] = previous
+		} else {
+			delete(b.vmFloating[vmID], externalIP)
+		}
+		b.mu.Unlock()
+	}
+
+	err = b.withClient(func(c *ovn.Client) error {
 		// A floating IP on an isolated network is not an error OVN reports: the
 		// row is accepted, and nothing is translated. Refuse instead, so the
 		// caller learns that a provider network is needed rather than finding
@@ -992,9 +1106,47 @@ func (b *OVNBackend) AttachFloatingIP(vmID, externalIP string) error {
 		if err := requireUplink(ctx, c, b.vmNetworkName(vmID)); err != nil {
 			return err
 		}
-		_, err := c.ReconcileNAT(ctx, b.floatingSpecs(""), nil)
+
+		// The cache was restored from the database on load, but a row can also
+		// have been added by another manager or by hand. Check the table itself
+		// before reconciling, otherwise a second guest inherits the address and
+		// both stop working.
+		rows, err := c.ListNATs(ctx)
+		if err != nil {
+			return err
+		}
+		if owner, conflict := floatingIPConflict(rows, externalIP, vmID); conflict {
+			return fmt.Errorf("%w: %s is already mapped to %s", ErrFloatingIPInUse, externalIP, owner)
+		}
+
+		_, err = c.ReconcileNAT(ctx, b.floatingSpecs(""), nil)
 		return err
 	})
+	if err != nil {
+		rollback()
+	}
+	return err
+}
+
+// floatingIPConflict reports whether table already maps externalIP to a VM other
+// than vmID, returning the logical IP it is mapped to. Rows owned by vmID are
+// not conflicts: re-attaching after the guest's private address changed is
+// exactly how that address is updated.
+func floatingIPConflict(rows []ovn.NAT, externalIP, vmID string) (string, bool) {
+	for i := range rows {
+		row := rows[i]
+		if row.ExternalIP != externalIP {
+			continue
+		}
+		if row.Type != ovn.NATTypeDNATAndSNAT && row.Type != ovn.NATTypeDNAT {
+			continue
+		}
+		if row.ExternalIDs["vmlet-vm"] == vmID {
+			continue
+		}
+		return row.LogicalIP, true
+	}
+	return "", false
 }
 
 // vmNetworkName resolves the network a VM was allocated on, defaulting to this
@@ -1353,18 +1505,37 @@ func (b *OVNBackend) ListPortForwards(vmID string) []PortForward {
 // snatRules re-derives the SNAT rows desired for a network from the current
 // database, so a release reconcile does not drop a VM's outbound masquerade.
 func (b *OVNBackend) snatRules(ctx context.Context, c *ovn.Client, network string) ([]ovn.SNATRule, error) {
-	subnet, _, _, externalIP, err := b.networkSubnetFor(networkNameToID(b, network))
+	id := networkNameToID(b, network)
+	subnet, _, _, externalIP, err := b.networkSubnetFor(id)
 	if err != nil {
 		return nil, err
 	}
 	if externalIP == "" {
 		return nil, nil
 	}
-	return []ovn.SNATRule{{
+	rules := []ovn.SNATRule{{
 		Router:     ovn.GatewayRouterName(network),
 		LogicalIP:  subnet,
 		ExternalIP: externalIP,
-	}}, nil
+	}}
+
+	b.mu.RLock()
+	n := b.networks[id]
+	var extra []string
+	if n != nil {
+		for _, s := range n.Subnets {
+			extra = append(extra, s.CIDR)
+		}
+	}
+	b.mu.RUnlock()
+	for _, cidr := range extra {
+		rules = append(rules, ovn.SNATRule{
+			Router:     ovn.GatewayRouterName(network),
+			LogicalIP:  cidr,
+			ExternalIP: externalIP,
+		})
+	}
+	return rules, nil
 }
 
 // networkNameToID maps a network name back to its ID for config lookup.
