@@ -726,6 +726,21 @@ func resolveKernelPath() string {
 // (loaded from SQLite). Called automatically by startVMHandler when the file is
 // missing — for example after a JSON→SQLite migration that did not preserve disk files.
 func regenerateVMConfigJSON(vm *models.MicroVMInstance) error {
+	// An adopted VM's config.json is the source platform's contract: it pins
+	// the exact kernel, boot args, drive and TAP. Regenerating it from vmlet's
+	// defaults can silently change the boot device or kernel of a live guest.
+	// Copy the original config during takeover and only set config_managed=true
+	// when vmlet is intended to own it.
+	if vm.Metadata.Labels != nil &&
+		vm.Metadata.Labels[models.LabelAdoptedFrom] != "" &&
+		vm.Metadata.Labels[models.LabelConfigManaged] != "true" {
+		return fmt.Errorf(
+			"refusing to regenerate config.json for adopted VM %s: copy the original config "+
+				"and set config_managed=true before letting vmlet own it",
+			vm.ID,
+		)
+	}
+
 	workDir := resolveWorkDir()
 	microvmDir := filepath.Join(workDir, "microvms", vm.ID)
 
@@ -2678,7 +2693,11 @@ func (s *HTTPServer) deleteVMHandler(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.manager.DeleteMicroVM(ctx, vm); err != nil {
 		log.Printf("Error deleting VM %s: %v\n", vmID, err)
-		http.Error(w, fmt.Sprintf("Failed to delete VM: %v", err), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, firecracker.ErrForeignVolume) {
+			status = http.StatusConflict
+		}
+		http.Error(w, fmt.Sprintf("Failed to delete VM: %v", err), status)
 		return
 	}
 

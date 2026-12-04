@@ -718,6 +718,8 @@ func TestApplyWritesRecordsWithoutTouchingVMs(t *testing.T) {
 	wantLabels := map[string]string{
 		LabelExternalRootfs:     h.zvolPath,
 		LabelAdoptedFrom:        "haioflash",
+		LabelStorageOwner:       models.StorageOwnerHaioflash,
+		LabelManagementMode:     models.ManagementModeDelegated,
 		LabelAdoptedUnit:        "firecracker-vm@vm-aaa.service",
 		LabelFirecrackerBin:     "/opt/haioflash/bin/firecracker",
 		LabelKernelPath:         "/opt/haioflash/kernels/vmlinux",

@@ -1194,10 +1194,15 @@ func (m *Manager) StartMicroVM(ctx context.Context, microvm *models.MicroVMInsta
 	// binding is the iface-id in the OVS DB, which ovn-controller owns and
 	// re-establishes itself: re-attaching would both double-claim the port and
 	// fail outright, because `ip link set dev X master br-int` cannot enslave an
-	// interface to an OVS bridge. A pre-wired VM's unit creates its own device.
+	// interface to an OVS bridge.
+	//
+	// Pre-wired VMs are included: an adopted VM's TAP may disappear when its
+	// old unit stops (tuntap devices are not persistent). Recreating the same
+	// name and re-attaching it to the same bridge preserves the guest's public
+	// address. EnsureTAPReady is idempotent and never touches an existing TAP
+	// beyond bringing it up and checking its bridge.
 	if tap := microvm.Network.TAPDevice; tap != "" &&
-		microvm.Network.AssignmentMethod != models.NetworkModeOVN &&
-		microvm.Network.AssignmentMethod != models.NetworkModePreWired {
+		microvm.Network.AssignmentMethod != models.NetworkModeOVN {
 		fmt.Printf("🔧 Ensuring TAP device %s is ready for VM %s...\n", tap, microvm.ID)
 		if err := m.networkManager.EnsureTAPReady(
 			tap,
@@ -1277,6 +1282,13 @@ func (m *Manager) DeleteMicroVM(ctx context.Context, microvm *models.MicroVMInst
 
 	fmt.Printf("🗑️  Deleting VM %s (status: %s)...\n", microvm.ID, microvm.Status)
 
+	// A VM whose root disk still belongs to another platform is never deleted:
+	// stop would kill the source platform's unit and the ZFS cleanup below
+	// would destroy its zvol. Fail before touching anything.
+	if err := guardForeignVolume(microvm); err != nil {
+		return err
+	}
+
 	// Step 1: Stop the microVM if it's running (force stop to ensure it stops).
 	// Check the live process too: a half-finished reinstall leaves the status
 	// at "creating" while a Firecracker process is alive holding the zvol
@@ -1309,44 +1321,54 @@ func (m *Manager) DeleteMicroVM(ctx context.Context, microvm *models.MicroVMInst
 	// Clean up TAP interface(s)
 	// Prefer removing the exact TAP device recorded in VM network info (DHCP mode)
 	if microvm.Network.TAPDevice != "" {
-		fmt.Printf("🧹 Cleaning up network for TAP: %s\n", microvm.Network.TAPDevice)
-
-		// Remove anti-spoofing protection first (ebtables/iptables rules)
-		if err := m.networkManager.removeAntiSpoofing(
-			microvm.Network.TAPDevice,
-			microvm.Network.MACAddress,
-			microvm.Network.IPAddress,
-			microvm.Network.IPv6Address,
-		); err != nil {
-			fmt.Printf("⚠️  Warning: Failed to remove anti-spoofing rules for %s: %v\n", microvm.Network.TAPDevice, err)
+		if microvm.Network.AssignmentMethod == models.NetworkModePreWired {
+			// The TAP belongs to the host bridge, not to vmlet. Removing it
+			// would disconnect a device another platform may still use.
+			fmt.Printf("ℹ️  Keeping pre-wired TAP %s (host-owned)\n", microvm.Network.TAPDevice)
 		} else {
-			fmt.Printf("✅ Removed anti-spoofing rules for %s\n", microvm.Network.TAPDevice)
-		}
+			fmt.Printf("🧹 Cleaning up network for TAP: %s\n", microvm.Network.TAPDevice)
 
-		// Remove bandwidth limits via reservation manager if available
-		if m.reservationMgr != nil {
-			if err := m.reservationMgr.RemoveBandwidthLimit(microvm.Network.TAPDevice); err != nil {
-				fmt.Printf("⚠️  Warning: Failed to remove bandwidth limits: %v\n", err)
+			// Remove anti-spoofing protection first (ebtables/iptables rules)
+			if err := m.networkManager.removeAntiSpoofing(
+				microvm.Network.TAPDevice,
+				microvm.Network.MACAddress,
+				microvm.Network.IPAddress,
+				microvm.Network.IPv6Address,
+			); err != nil {
+				fmt.Printf("⚠️  Warning: Failed to remove anti-spoofing rules for %s: %v\n", microvm.Network.TAPDevice, err)
+			} else {
+				fmt.Printf("✅ Removed anti-spoofing rules for %s\n", microvm.Network.TAPDevice)
 			}
-		}
 
-		// Now remove the TAP interface
-		if err := m.networkManager.removeTAPInterface(microvm.Network.TAPDevice); err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Errorf("failed to remove TAP interface %s: %w", microvm.Network.TAPDevice, err))
-		} else {
-			fmt.Printf("✅ Removed TAP interface: %s\n", microvm.Network.TAPDevice)
+			// Remove bandwidth limits via reservation manager if available
+			if m.reservationMgr != nil {
+				if err := m.reservationMgr.RemoveBandwidthLimit(microvm.Network.TAPDevice); err != nil {
+					fmt.Printf("⚠️  Warning: Failed to remove bandwidth limits: %v\n", err)
+				}
+			}
+
+			// Now remove the TAP interface
+			if err := m.networkManager.removeTAPInterface(microvm.Network.TAPDevice); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("failed to remove TAP interface %s: %w", microvm.Network.TAPDevice, err))
+			} else {
+				fmt.Printf("✅ Removed TAP interface: %s\n", microvm.Network.TAPDevice)
+			}
 		}
 	}
 
-	// Also attempt legacy/alternate naming to cover older VMs
-	legacyTap := m.tapNameFor(microvm.ID)
-	if legacyTap != microvm.Network.TAPDevice {
-		// Clean up legacy TAP anti-spoofing rules too
-		m.networkManager.removeAntiSpoofing(legacyTap, microvm.Network.MACAddress, microvm.Network.IPAddress, microvm.Network.IPv6Address)
-		if m.reservationMgr != nil {
-			m.reservationMgr.RemoveBandwidthLimit(legacyTap)
+	// Also attempt legacy/alternate naming to cover older VMs. A pre-wired VM
+	// is excluded: its TAP name is part of the imported state and must not be
+	// guessed at.
+	if microvm.Network.AssignmentMethod != models.NetworkModePreWired {
+		legacyTap := m.tapNameFor(microvm.ID)
+		if legacyTap != microvm.Network.TAPDevice {
+			// Clean up legacy TAP anti-spoofing rules too
+			m.networkManager.removeAntiSpoofing(legacyTap, microvm.Network.MACAddress, microvm.Network.IPAddress, microvm.Network.IPv6Address)
+			if m.reservationMgr != nil {
+				m.reservationMgr.RemoveBandwidthLimit(legacyTap)
+			}
+			m.networkManager.removeTAPInterface(legacyTap)
 		}
-		m.networkManager.removeTAPInterface(legacyTap)
 	}
 
 	// Clean up legacy network (for backward compatibility)

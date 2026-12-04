@@ -15,9 +15,18 @@ import (
 const (
 	// LabelExternalRootfs is read by the firecracker manager and by
 	// regenerateVMConfigJSON to resolve an adopted VM's root device.
-	LabelExternalRootfs = "external_rootfs_path"
+	LabelExternalRootfs = models.LabelExternalRootfs
 	// LabelAdoptedFrom records which platform the VM came from.
-	LabelAdoptedFrom = "adopted_from"
+	LabelAdoptedFrom = models.LabelAdoptedFrom
+	// LabelStorageOwner is the platform that owns the root disk. An adopted
+	// VM keeps its original disk, so the source platform owns it until an
+	// operator explicitly transfers ownership.
+	LabelStorageOwner = models.LabelStorageOwner
+	// LabelManagementMode is delegated while the source platform's unit still
+	// controls the VM, and native after vmlet takes over.
+	LabelManagementMode = models.LabelManagementMode
+	// LabelConfigManaged is true only when vmlet may rewrite config.json.
+	LabelConfigManaged = models.LabelConfigManaged
 	// LabelAdoptedAt is when the record was created.
 	LabelAdoptedAt = "adopted_at"
 	// LabelAdoptedUnit is the systemd unit that already manages the VM.
@@ -215,6 +224,8 @@ func ToMicroVM(d Discovery, opts ApplyOptions) *models.MicroVMInstance {
 func adoptionLabels(d Discovery, now time.Time) map[string]string {
 	labels := map[string]string{
 		LabelAdoptedFrom:        "haioflash",
+		LabelStorageOwner:       models.StorageOwnerHaioflash,
+		LabelManagementMode:     models.ManagementModeDelegated,
 		LabelAdoptedAt:          now.UTC().Format(time.RFC3339),
 		LabelRunningWhenAdopted: boolLabel(d.Running),
 		LabelUnitEnabled:        boolLabel(d.UnitEnabled),

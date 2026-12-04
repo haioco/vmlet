@@ -1,3 +1,4 @@
+# Managed by vmlet - do not edit; regenerated on every VM start.
 [Unit]
 Description=Firecracker VM %i
 Documentation=https://github.com/haioco/vmlet
