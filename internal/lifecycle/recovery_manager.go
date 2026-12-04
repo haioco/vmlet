@@ -17,19 +17,19 @@ import (
 type RecoveryAction string
 
 const (
-	RecoveryActionRestart    RecoveryAction = "restart"
-	RecoveryActionRecreate   RecoveryAction = "recreate"
-	RecoveryActionMigrate    RecoveryAction = "migrate"
-	RecoveryActionManual     RecoveryAction = "manual"
+	RecoveryActionRestart  RecoveryAction = "restart"
+	RecoveryActionRecreate RecoveryAction = "recreate"
+	RecoveryActionMigrate  RecoveryAction = "migrate"
+	RecoveryActionManual   RecoveryAction = "manual"
 )
 
 // RecoveryAttempt represents a single recovery attempt
 type RecoveryAttempt struct {
-	Timestamp    time.Time      `json:"timestamp"`
-	Action       RecoveryAction `json:"action"`
-	Success      bool           `json:"success"`
-	Error        string         `json:"error,omitempty"`
-	Duration     time.Duration  `json:"duration"`
+	Timestamp time.Time      `json:"timestamp"`
+	Action    RecoveryAction `json:"action"`
+	Success   bool           `json:"success"`
+	Error     string         `json:"error,omitempty"`
+	Duration  time.Duration  `json:"duration"`
 }
 
 // RecoveryStatus represents the recovery status of a microVM
@@ -47,13 +47,13 @@ type RecoveryStatus struct {
 
 // CircuitBreaker prevents recovery thrashing by stopping auto-recovery after repeated failures
 type CircuitBreaker struct {
-	FailureCount    int
-	FailureTimes    []time.Time
-	Open            bool
-	OpenSince       time.Time
-	MaxFailures     int
-	CooldownPeriod  time.Duration
-	Window          time.Duration
+	FailureCount   int
+	FailureTimes   []time.Time
+	Open           bool
+	OpenSince      time.Time
+	MaxFailures    int
+	CooldownPeriod time.Duration
+	Window         time.Duration
 }
 
 func NewCircuitBreaker() *CircuitBreaker {
@@ -110,10 +110,10 @@ func (cb *CircuitBreaker) IsOpen() bool {
 type RecoveryManager struct {
 	microvmManager api.MicroVMManagerInterface
 	config         *Config
-	
-	mu             sync.RWMutex
-	recoveryStatus map[string]*RecoveryStatus
-	activeRecovery map[string]context.CancelFunc
+
+	mu              sync.RWMutex
+	recoveryStatus  map[string]*RecoveryStatus
+	activeRecovery  map[string]context.CancelFunc
 	circuitBreakers map[string]*CircuitBreaker
 }
 
@@ -135,7 +135,7 @@ func (rm *RecoveryManager) RecoverMicroVM(ctx context.Context, microvm *models.M
 	}
 
 	rm.mu.Lock()
-	
+
 	// Check if recovery is already in progress
 	if cancel, exists := rm.activeRecovery[microvm.ID]; exists {
 		rm.mu.Unlock()
@@ -206,7 +206,7 @@ func (rm *RecoveryManager) performRecovery(ctx context.Context, microvm *models.
 
 	// Determine recovery action based on attempt count
 	action := rm.determineRecoveryAction(status.AttemptCount)
-	
+
 	// Calculate backoff delay
 	backoffDelay := rm.calculateBackoffDelay(status.AttemptCount)
 	if backoffDelay > 0 {
@@ -328,7 +328,7 @@ func (rm *RecoveryManager) executeRestart(ctx context.Context, microvm *models.M
 	}
 
 	// Verify the microVM is running
-	status, err := rm.microvmManager.GetMicroVMStatus(ctx, microvm.ID)
+	status, err := statusFor(ctx, rm.microvmManager, microvm)
 	if err != nil {
 		return fmt.Errorf("failed to verify microVM status after restart: %w", err)
 	}
@@ -408,7 +408,7 @@ func (rm *RecoveryManager) executeMigrate(ctx context.Context, microvm *models.M
 	// 2. Transferring storage (if not shared)
 	// 3. Recreating the microVM on the new node
 	// 4. Updating network configuration
-	
+
 	return fmt.Errorf("migration recovery not yet implemented")
 }
 
@@ -420,17 +420,17 @@ func (rm *RecoveryManager) executeManualIntervention(ctx context.Context, microv
 	// 2. Create support tickets
 	// 3. Update monitoring systems
 	// 4. Possibly disable the microVM to prevent further issues
-	
+
 	fmt.Printf("MANUAL INTERVENTION REQUIRED: MicroVM %s (Customer: %s) requires manual recovery\n",
 		microvm.ID, microvm.Metadata.CustomerID)
-	
+
 	// Disable automatic recovery for this microVM
 	rm.mu.Lock()
 	if status, exists := rm.recoveryStatus[microvm.ID]; exists {
 		status.RecoveryDisabled = true
 	}
 	rm.mu.Unlock()
-	
+
 	return fmt.Errorf("microVM marked for manual intervention")
 }
 
@@ -443,13 +443,13 @@ func (rm *RecoveryManager) calculateBackoffDelay(attemptCount int) time.Duration
 	// Exponential backoff: base * 2^(attempt-1)
 	multiplier := 1 << (attemptCount - 1) // 2^(attempt-1)
 	delay := rm.config.RecoveryBackoffBase * time.Duration(multiplier)
-	
+
 	// Cap the maximum delay at 10 minutes
 	maxDelay := 10 * time.Minute
 	if delay > maxDelay {
 		delay = maxDelay
 	}
-	
+
 	return delay
 }
 
@@ -574,9 +574,9 @@ func (rm *RecoveryManager) GetRecoveryStatistics() map[string]interface{} {
 		if status.RecoveryDisabled {
 			disabledCount++
 		}
-		
+
 		totalAttempts += status.AttemptCount
-		
+
 		for _, attempt := range status.Attempts {
 			if attempt.Success {
 				successfulRecoveries++
@@ -592,12 +592,12 @@ func (rm *RecoveryManager) GetRecoveryStatistics() map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"total_microvms":         totalMicroVMs,
-		"currently_recovering":   recoveringCount,
-		"recovery_disabled":      disabledCount,
-		"total_attempts":         totalAttempts,
-		"successful_recoveries":  successfulRecoveries,
-		"failed_recoveries":      failedRecoveries,
-		"success_rate_percent":   successRate,
+		"total_microvms":        totalMicroVMs,
+		"currently_recovering":  recoveringCount,
+		"recovery_disabled":     disabledCount,
+		"total_attempts":        totalAttempts,
+		"successful_recoveries": successfulRecoveries,
+		"failed_recoveries":     failedRecoveries,
+		"success_rate_percent":  successRate,
 	}
 }

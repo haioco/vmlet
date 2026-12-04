@@ -3,9 +3,12 @@ package migration
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/haioco/vmlet/internal/models"
 )
 
 func TestFlagsSubset(t *testing.T) {
@@ -159,6 +162,29 @@ func TestDeleteExportRejectsTraversal(t *testing.T) {
 	}
 	if err := s.DeleteExport("/abs"); err == nil {
 		t.Fatal("absolute export name must be rejected")
+	}
+}
+
+func TestAdoptedVMIsNotMigratable(t *testing.T) {
+	for _, mode := range []string{models.ManagementModeDelegated, models.ManagementModeInventory} {
+		vm := &models.MicroVMInstance{
+			ID: "vm-adopted",
+			Metadata: models.MicroVMMetadata{Labels: map[string]string{
+				models.LabelManagementMode: mode,
+			}},
+		}
+		s := &Service{hooks: &Hooks{
+			GetVM: func(string) (*models.MicroVMInstance, bool) { return vm, true },
+			// The guard must fire before liveness/storage checks.
+			IsVMProcessRunning: func(string) bool { return true },
+			VMWorkDir:          func(string) string { return t.TempDir() },
+		}}
+		if _, err := s.StartLive(vm.ID, &MigrationRequest{}); !errors.Is(err, ErrAdoptedVMNotMigratable) {
+			t.Fatalf("StartLive(%s) = %v, want ErrAdoptedVMNotMigratable", mode, err)
+		}
+		if _, err := s.ExportVM(vm.ID); !errors.Is(err, ErrAdoptedVMNotMigratable) {
+			t.Fatalf("ExportVM(%s) = %v, want ErrAdoptedVMNotMigratable", mode, err)
+		}
 	}
 }
 

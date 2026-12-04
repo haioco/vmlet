@@ -30,7 +30,7 @@ const (
 	// LabelAdoptedAt is when the record was created.
 	LabelAdoptedAt = "adopted_at"
 	// LabelAdoptedUnit is the systemd unit that already manages the VM.
-	LabelAdoptedUnit = "haioflash_unit"
+	LabelAdoptedUnit = models.LabelAdoptedUnit
 	// LabelUnitEnabled records whether that unit was enabled (boot-time start).
 	LabelUnitEnabled = "unit_enabled"
 	// LabelFirecrackerBin records which firecracker binary the VM pins.

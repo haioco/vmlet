@@ -28,6 +28,9 @@ func (s *Service) StartLive(vmID string, req *MigrationRequest) (*MigrationStatu
 	if !ok {
 		return nil, ErrVMNotFound
 	}
+	if vm.IsDelegated() || vm.IsInventoryOnly() {
+		return nil, ErrAdoptedVMNotMigratable
+	}
 	if !vm.IsRunning() || !s.hooks.IsVMProcessRunning(vmID) {
 		return nil, ErrVMNotRunning
 	}

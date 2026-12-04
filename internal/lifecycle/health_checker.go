@@ -14,32 +14,32 @@ import (
 
 // HealthStatus represents the health status of a microVM
 type HealthStatus struct {
-	MicroVMID        string                 `json:"microvm_id"`
-	IsHealthy        bool                   `json:"is_healthy"`
-	LastHealthCheck  time.Time              `json:"last_health_check"`
-	LastHealthyTime  time.Time              `json:"last_healthy_time"`
-	FailureCount     int                    `json:"failure_count"`
-	HealthChecks     map[string]CheckResult `json:"health_checks"`
-	ErrorMessage     string                 `json:"error_message,omitempty"`
+	MicroVMID       string                 `json:"microvm_id"`
+	IsHealthy       bool                   `json:"is_healthy"`
+	LastHealthCheck time.Time              `json:"last_health_check"`
+	LastHealthyTime time.Time              `json:"last_healthy_time"`
+	FailureCount    int                    `json:"failure_count"`
+	HealthChecks    map[string]CheckResult `json:"health_checks"`
+	ErrorMessage    string                 `json:"error_message,omitempty"`
 }
 
 // CheckResult represents the result of a specific health check
 type CheckResult struct {
-	Name        string        `json:"name"`
-	Success     bool          `json:"success"`
-	Duration    time.Duration `json:"duration"`
-	Error       string        `json:"error,omitempty"`
-	Timestamp   time.Time     `json:"timestamp"`
+	Name      string        `json:"name"`
+	Success   bool          `json:"success"`
+	Duration  time.Duration `json:"duration"`
+	Error     string        `json:"error,omitempty"`
+	Timestamp time.Time     `json:"timestamp"`
 }
 
 // HealthChecker manages health checking for microVMs
 type HealthChecker struct {
 	microvmManager api.MicroVMManagerInterface
 	config         *Config
-	
-	mu            sync.RWMutex
-	healthStatus  map[string]*HealthStatus
-	unhealthyVMs  map[string]time.Time
+
+	mu           sync.RWMutex
+	healthStatus map[string]*HealthStatus
+	unhealthyVMs map[string]time.Time
 }
 
 // NewHealthChecker creates a new health checker
@@ -105,7 +105,7 @@ func (hc *HealthChecker) CheckHealth(ctx context.Context, microvm *models.MicroV
 	} else {
 		status.FailureCount++
 		hc.unhealthyVMs[microvm.ID] = time.Now()
-		
+
 		// Collect error messages from failed checks
 		var errors []string
 		for _, check := range status.HealthChecks {
@@ -176,7 +176,7 @@ func (hc *HealthChecker) checkProcessStatus(ctx context.Context, microvm *models
 		Timestamp: start,
 	}
 
-	status, err := hc.microvmManager.GetMicroVMStatus(ctx, microvm.ID)
+	status, err := statusFor(ctx, hc.microvmManager, microvm)
 	result.Duration = time.Since(start)
 
 	if err != nil {
@@ -292,16 +292,16 @@ func (hc *HealthChecker) checkResourceUsage(ctx context.Context, microvm *models
 	// For now, this is a placeholder check
 	// In a real implementation, this would query actual resource usage
 	// from the hypervisor or guest agent
-	
+
 	result.Duration = time.Since(start)
 	result.Success = true
-	
+
 	// TODO: Implement actual resource usage checking
 	// This could involve:
 	// - Querying firecracker API for resource metrics
 	// - Using cgroups to check resource consumption
 	// - Connecting to guest agent for internal metrics
-	
+
 	return result
 }
 

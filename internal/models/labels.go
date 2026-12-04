@@ -12,9 +12,13 @@ const (
 	// LabelStorageOwner records who may create, resize or destroy the root
 	// disk: "vmlet" or the source platform (for example "haioflash").
 	LabelStorageOwner = "storage_owner"
-	// LabelManagementMode records who controls the VM lifecycle: "delegated"
-	// (the source platform's systemd unit) or "native" (vmlet's own unit).
+	// LabelManagementMode records who controls the VM lifecycle: "inventory"
+	// (read-only), "delegated" (the source platform's systemd unit) or
+	// "native" (vmlet's own unit).
 	LabelManagementMode = "management_mode"
+	// LabelAdoptedUnit is the systemd unit that already runs an adopted VM
+	// (for example firecracker-vm@<id>.service or a static unit).
+	LabelAdoptedUnit = "haioflash_unit"
 	// LabelConfigManaged is set to "true" once vmlet may generate or rewrite
 	// the VM's config.json. Adopted VMs keep their original config verbatim
 	// until an operator explicitly takes ownership.
@@ -29,6 +33,39 @@ const (
 
 // Values for LabelManagementMode.
 const (
+	ManagementModeInventory = "inventory"
 	ManagementModeDelegated = "delegated"
 	ManagementModeNative    = "native"
 )
+
+// Label returns the VM's label value, or "" when the VM has no labels. It keeps
+// callers free of nil checks on Metadata.Labels.
+func (m *MicroVMInstance) Label(key string) string {
+	if m == nil || m.Metadata.Labels == nil {
+		return ""
+	}
+	return m.Metadata.Labels[key]
+}
+
+// ManagementMode reports who currently controls the VM's lifecycle. A VM with
+// no label is vmlet-created and therefore native.
+func (m *MicroVMInstance) ManagementMode() string {
+	if mode := m.Label(LabelManagementMode); mode != "" {
+		return mode
+	}
+	return ManagementModeNative
+}
+
+// IsDelegated reports whether the source platform's systemd unit still owns the
+// VM. Such a VM must never be started, stopped or deleted through vmlet's own
+// unit template, and its config must not be regenerated.
+func (m *MicroVMInstance) IsDelegated() bool {
+	return m.ManagementMode() == ManagementModeDelegated
+}
+
+// IsInventoryOnly reports whether the record is read-only inventory: vmlet may
+// display it but must not start, stop or delete it until an operator moves it
+// to delegated or native.
+func (m *MicroVMInstance) IsInventoryOnly() bool {
+	return m.ManagementMode() == ManagementModeInventory
+}

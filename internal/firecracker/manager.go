@@ -1162,6 +1162,12 @@ func (m *Manager) StartMicroVM(ctx context.Context, microvm *models.MicroVMInsta
 	if microvm == nil {
 		return fmt.Errorf("microvm cannot be nil")
 	}
+	if microvm.IsInventoryOnly() {
+		return fmt.Errorf("%w: VM %s", ErrReadOnlyInventory, microvm.ID)
+	}
+	if microvm.IsDelegated() {
+		return m.StartDelegatedMicroVM(ctx, microvm)
+	}
 
 	// Keep the OVN allocator's subnet selection in sync with the persisted VM:
 	// a restart empties the in-process cache, and reallocating later must not
@@ -1171,13 +1177,22 @@ func (m *Manager) StartMicroVM(ctx context.Context, microvm *models.MicroVMInsta
 	}
 
 	// If already running, just refresh status and return
-	if m.IsVMProcessRunning(microvm.ID) {
+	if m.IsVMProcessRunningFor(microvm) {
 		microvm.Status = models.MicroVMStatusRunning
 		microvm.UpdateLastActivity()
 		if err := m.UpdateVMProcessInfo(microvm); err != nil {
 			fmt.Printf("Warning: failed to update process info for VM %s: %v\n", microvm.ID, err)
 		}
 		return nil
+	}
+
+	// A native record keeps the source unit name for rollback. If that unit is
+	// still active, starting vmlet's template would create a second writer on
+	// the same zvol.
+	if unit := strings.TrimSpace(microvm.Label(models.LabelAdoptedUnit)); unit != "" &&
+		unit != m.ServiceName(microvm.ID) && unitIsActive(unit) {
+		return fmt.Errorf("%w: source unit %s is active; stop it before native start",
+			ErrSplitBrain, unit)
 	}
 
 	// Proceed to start if we have a config; allow recovery from 'creating' or 'error' states
@@ -1248,6 +1263,12 @@ func (m *Manager) StopMicroVM(ctx context.Context, microvm *models.MicroVMInstan
 	if microvm == nil {
 		return fmt.Errorf("microvm cannot be nil")
 	}
+	if microvm.IsInventoryOnly() {
+		return fmt.Errorf("%w: VM %s", ErrReadOnlyInventory, microvm.ID)
+	}
+	if microvm.IsDelegated() {
+		return m.StopDelegatedMicroVM(ctx, microvm, force)
+	}
 
 	if !microvm.CanBeStopped() && !force {
 		return fmt.Errorf("microvm %s cannot be stopped, current status: %s", microvm.ID, microvm.Status)
@@ -1255,12 +1276,12 @@ func (m *Manager) StopMicroVM(ctx context.Context, microvm *models.MicroVMInstan
 
 	microvm.Status = models.MicroVMStatusStopping
 
-	// Find and stop the firecracker process. stopFirecracker now verifies the
+	// Find and stop the firecracker process. stopUnit now verifies the
 	// unit actually left active/activating state, so an error here means the
 	// guest may still be running (e.g. stuck in uninterruptible I/O). Returning
 	// the error lets DELETE fail loudly instead of reporting a clean delete
 	// while the zvol/TAP/address are still held by a live guest.
-	if err := m.stopFirecracker(ctx, microvm.ID, force); err != nil {
+	if err := m.stopUnit(ctx, microvm.ID, m.ServiceName(microvm.ID), force); err != nil {
 		microvm.Status = models.MicroVMStatusError
 		return fmt.Errorf("failed to stop firecracker: %w", err)
 	}
@@ -1294,7 +1315,7 @@ func (m *Manager) DeleteMicroVM(ctx context.Context, microvm *models.MicroVMInst
 	// at "creating" while a Firecracker process is alive holding the zvol
 	// open — without this stop, the delete below fails with "dataset is busy"
 	// and the disk silently survives the reinstall.
-	if microvm.IsRunning() || m.IsVMProcessRunning(microvm.ID) {
+	if microvm.IsRunning() || m.IsVMProcessRunningFor(microvm) {
 		fmt.Printf("🛑 Stopping VM %s before deletion...\n", microvm.ID)
 		if err := m.StopMicroVM(ctx, microvm, true); err != nil {
 			return fmt.Errorf("failed to stop microvm before deletion: %w", err)
@@ -1305,7 +1326,7 @@ func (m *Manager) DeleteMicroVM(ctx context.Context, microvm *models.MicroVMInst
 	fmt.Printf("⏳ Verifying VM %s is fully stopped...\n", microvm.ID)
 	maxRetries := 10
 	for i := 0; i < maxRetries; i++ {
-		if !m.IsVMProcessRunning(microvm.ID) {
+		if !m.IsVMProcessRunningFor(microvm) {
 			fmt.Printf("✅ VM %s confirmed stopped\n", microvm.ID)
 			break
 		}
@@ -1634,16 +1655,15 @@ func (m *Manager) startFirecracker(ctx context.Context, microvmID, configPath, s
 	return nil
 }
 
-// stopFirecracker stops a firecracker VM service and verifies it actually left
-// the active/activating state.
+// stopUnit stops a systemd unit and verifies it actually left the
+// active/activating state.
 //
 // `systemctl kill -s SIGKILL` alone does not stop the unit: systemd keeps the
 // unit "active" while the process is still alive, and Firecracker can sit in
 // uninterruptible (D) state on a thrashing ZFS host. The old force path ignored
 // that, marked the VM stopped, and a subsequent delete reported success while
 // the guest kept the zvol, TAP and IP. Always escalate and verify here.
-func (m *Manager) stopFirecracker(ctx context.Context, microvmID string, force bool) error {
-	serviceName := m.ServiceName(microvmID)
+func (m *Manager) stopUnit(ctx context.Context, microvmID, serviceName string, force bool) error {
 
 	if force {
 		// Kill the process, then ask systemd to bring the unit down as well so
@@ -2805,7 +2825,7 @@ func (m *Manager) GetVMProcessInfo(vmID string) (*models.ProcessInfo, error) {
 
 // UpdateVMProcessInfo updates the process information for a VM after starting
 func (m *Manager) UpdateVMProcessInfo(microvm *models.MicroVMInstance) error {
-	if processInfo, err := m.GetVMProcessInfo(microvm.ID); err == nil {
+	if processInfo, err := m.GetVMProcessInfoFor(microvm); err == nil {
 		microvm.ProcessInfo = processInfo
 		return nil
 	} else {

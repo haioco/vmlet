@@ -48,6 +48,29 @@ func TestGuardForeignVolume(t *testing.T) {
 				}},
 			},
 		},
+		{
+			name: "delegated VM is protected even after storage transfer",
+			vm: &models.MicroVMInstance{
+				ID: "vm-delegated",
+				Metadata: models.MicroVMMetadata{Labels: map[string]string{
+					models.LabelManagementMode: models.ManagementModeDelegated,
+					models.LabelAdoptedUnit:    "firecracker-vm@vm-delegated.service",
+					models.LabelExternalRootfs: "/dev/zvol/default/haioflash-microvms/vm-delegated",
+					models.LabelStorageOwner:   models.StorageOwnerVMLET,
+				}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "inventory VM is protected",
+			vm: &models.MicroVMInstance{
+				ID: "vm-inventory",
+				Metadata: models.MicroVMMetadata{Labels: map[string]string{
+					models.LabelManagementMode: models.ManagementModeInventory,
+				}},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {

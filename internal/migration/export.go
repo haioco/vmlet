@@ -35,6 +35,9 @@ func (s *Service) ExportVM(vmID string) (string, error) {
 	if !ok {
 		return "", ErrVMNotFound
 	}
+	if vm.IsDelegated() || vm.IsInventoryOnly() {
+		return "", ErrAdoptedVMNotMigratable
+	}
 	if s.hooks.IsVMProcessRunning(vmID) {
 		return "", fmt.Errorf("VM is running — stop it before cold export (or use live migration)")
 	}

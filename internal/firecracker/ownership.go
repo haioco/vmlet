@@ -22,6 +22,15 @@ func guardForeignVolume(vm *models.MicroVMInstance) error {
 	if vm == nil || vm.Metadata.Labels == nil {
 		return nil
 	}
+	// Delegated/inventory records are still controlled by the source platform's
+	// unit. Even if storage ownership was transferred, deleting through vmlet
+	// would stop the wrong unit and then destroy a disk the source may still
+	// have open. A native takeover must flip management_mode first.
+	if mode := vm.ManagementMode(); mode == models.ManagementModeDelegated || mode == models.ManagementModeInventory {
+		return fmt.Errorf("%w: VM %s is still management_mode=%s (unit %q); "+
+			"take it over natively before deleting",
+			ErrForeignVolume, vm.ID, mode, vm.Label(models.LabelAdoptedUnit))
+	}
 	if vm.Metadata.Labels[models.LabelExternalRootfs] == "" {
 		return nil
 	}

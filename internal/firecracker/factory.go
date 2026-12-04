@@ -115,3 +115,13 @@ func (a *MicroVMManagerAdapter) DeleteMicroVM(ctx context.Context, microvm *mode
 func (a *MicroVMManagerAdapter) GetMicroVMStatus(ctx context.Context, microvmID string) (models.MicroVMStatus, error) {
 	return a.manager.GetMicroVMStatus(ctx, microvmID)
 }
+
+// GetMicroVMStatusFor resolves status through the unit that owns the VM.
+func (a *MicroVMManagerAdapter) GetMicroVMStatusFor(ctx context.Context, vm *models.MicroVMInstance) (models.MicroVMStatus, error) {
+	return a.manager.GetMicroVMStatusFor(ctx, vm)
+}
+
+// IsVMProcessRunningFor resolves liveness through the unit that owns the VM.
+func (a *MicroVMManagerAdapter) IsVMProcessRunningFor(vm *models.MicroVMInstance) bool {
+	return a.manager.IsVMProcessRunningFor(vm)
+}

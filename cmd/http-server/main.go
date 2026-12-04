@@ -2346,7 +2346,7 @@ func (s *HTTPServer) getVMHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Cache miss - get fresh data
 	// Get current status from manager
-	if status, err := s.manager.GetMicroVMStatus(context.Background(), vmID); err == nil {
+	if status, err := s.manager.GetMicroVMStatusFor(context.Background(), vm); err == nil {
 		vm.Status = status
 	}
 
@@ -2370,22 +2370,37 @@ func (s *HTTPServer) startVMHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An inventory-only adoption is visible, not controllable. Fail before
+	// touching config.json or installing a unit.
+	if vm.IsInventoryOnly() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "read_only_inventory",
+			"message": "this VM was adopted for visibility only; move it to delegated or native before starting it",
+		})
+		return
+	}
+
 	// Auto-regenerate config.json from DB state if missing (e.g. after JSON→SQLite migration).
+	// Delegated VMs are owned by their source platform: never write their config.
 	workDir := resolveWorkDir()
 	configPath := filepath.Join(workDir, "microvms", vmID, "config.json")
-	if _, statErr := os.Stat(configPath); os.IsNotExist(statErr) {
-		log.Printf("⚠️  config.json missing for VM %s — regenerating from DB state", vmID)
-		if regenErr := regenerateVMConfigJSON(vm); regenErr != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":   "config_regen_failed",
-				"message": fmt.Sprintf("config.json missing and could not be regenerated: %v", regenErr),
-				"status":  string(vm.Status),
-			})
-			return
+	if !vm.IsDelegated() {
+		if _, statErr := os.Stat(configPath); os.IsNotExist(statErr) {
+			log.Printf("⚠️  config.json missing for VM %s — regenerating from DB state", vmID)
+			if regenErr := regenerateVMConfigJSON(vm); regenErr != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":   "config_regen_failed",
+					"message": fmt.Sprintf("config.json missing and could not be regenerated: %v", regenErr),
+					"status":  string(vm.Status),
+				})
+				return
+			}
+			log.Printf("✅ config.json regenerated for VM %s", vmID)
 		}
-		log.Printf("✅ config.json regenerated for VM %s", vmID)
 	}
 
 	// Attempt start even if status is 'creating' to recover stuck VMs.
@@ -2417,8 +2432,11 @@ func (s *HTTPServer) startVMHandler(w http.ResponseWriter, r *http.Request) {
 		go s.startFastDHCPDiscovery(vm.ID, 90*time.Second, 3*time.Second)
 	}
 
-	// Enable auto-start when VM is started
-	vm.SetAutoStart(true)
+	// Enable auto-start when VM is started, except for delegated VMs: their
+	// boot policy belongs to the source platform until a native takeover.
+	if !vm.IsDelegated() {
+		vm.SetAutoStart(true)
+	}
 
 	// Invalidate caches after VM start
 	s.invalidateTAPCache(vmID)
@@ -2579,7 +2597,7 @@ func (s *HTTPServer) changeIPHandler(w http.ResponseWriter, r *http.Request) {
 	defer s.endVMOp(vmID)
 
 	// Step 1: Stop the VM if it's running
-	wasRunning := vm.IsRunning() || s.manager.IsVMProcessRunning(vmID)
+	wasRunning := vm.IsRunning() || s.manager.IsVMProcessRunningFor(vm)
 	if wasRunning {
 		log.Printf("🛑 Stopping VM %s for IP/MAC change...\n", vmID)
 		if err := s.manager.StopMicroVM(context.Background(), vm, false); err != nil {
@@ -2590,7 +2608,7 @@ func (s *HTTPServer) changeIPHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		// Wait for VM to fully stop
 		for i := 0; i < 20; i++ {
-			if !s.manager.IsVMProcessRunning(vmID) {
+			if !s.manager.IsVMProcessRunningFor(vm) {
 				break
 			}
 			time.Sleep(500 * time.Millisecond)
@@ -2853,7 +2871,7 @@ func (s *HTTPServer) reinstallVMHandler(w http.ResponseWriter, r *http.Request) 
 	// reinstall can leave the status at "creating" while a Firecracker
 	// process is alive and holding the zvol open — `zfs destroy` then fails
 	// with "dataset is busy" and the disk silently survives the reinstall.
-	if vm.Status == models.MicroVMStatusRunning || s.manager.IsVMProcessRunning(vmID) {
+	if vm.Status == models.MicroVMStatusRunning || s.manager.IsVMProcessRunningFor(vm) {
 		_ = s.manager.StopMicroVM(ctx, vm, true)
 	}
 	if err := s.manager.DeleteMicroVM(ctx, vm); err != nil {
@@ -5366,7 +5384,7 @@ func (s *HTTPServer) syncVMRealState(vm *models.MicroVMInstance) {
 	}
 
 	// Check if the VM process is actually running
-	isRunning := s.manager.IsVMProcessRunning(vm.ID)
+	isRunning := s.manager.IsVMProcessRunningFor(vm)
 
 	// Sync status if it doesn't match reality
 	if isRunning && vm.Status != models.MicroVMStatusRunning {
@@ -5485,7 +5503,7 @@ func (s *HTTPServer) loadVMsFromDisk() error {
 	runningCount := 0
 	tapUpdated := 0
 	for vmID, vm := range s.snapshotVMMap() {
-		if s.manager.IsVMProcessRunning(vmID) {
+		if s.manager.IsVMProcessRunningFor(vm) {
 			vm.Status = models.MicroVMStatusRunning
 			// Update process info for running VMs
 			if err := s.manager.UpdateVMProcessInfo(vm); err != nil {
@@ -5567,15 +5585,15 @@ func (s *HTTPServer) saveVMsToDisk() error {
 }
 
 // isVMActuallyRunning checks if a VM is actually running by checking processes
-func (s *HTTPServer) isVMActuallyRunning(vmID string) bool {
-	return s.manager.IsVMProcessRunning(vmID)
+func (s *HTTPServer) isVMActuallyRunning(vm *models.MicroVMInstance) bool {
+	return s.manager.IsVMProcessRunningFor(vm)
 }
 
 // reattachVMProcess recovers ProcessInfo for a VM whose firecracker.pid file is
 // missing but whose systemd service is active. This covers VMs that predate the
 // current service work-dir (e.g. recovered from billing panel without full disk state).
 func (s *HTTPServer) reattachVMProcess(vm *models.MicroVMInstance) error {
-	serviceName := s.manager.ServiceName(vm.ID)
+	serviceName := s.manager.ServiceNameFor(vm)
 	out, err := exec.Command("systemctl", "show", "--property=MainPID", "--value", serviceName).Output()
 	if err != nil {
 		return fmt.Errorf("systemctl show failed: %w", err)
@@ -5627,11 +5645,14 @@ func (s *HTTPServer) autoStartVMs() {
 		return
 	}
 
-	// First, detect which VMs are actually still running
-	runningVMs, err := s.manager.DetectRunningVMs()
-	if err != nil {
-		fmt.Printf("⚠️  Failed to detect running VMs: %v\n", err)
-		runningVMs = []string{}
+	// First, detect which VMs are actually still running. A VM-aware check is
+	// required: adopted records live under a source unit, not this manager's
+	// template, so a plain work-dir scan would report them stopped.
+	runningVMs := make([]string, 0)
+	for vmID, vm := range s.snapshotVMMap() {
+		if s.manager.IsVMProcessRunningFor(vm) {
+			runningVMs = append(runningVMs, vmID)
+		}
 	}
 
 	fmt.Printf("🔍 Detected %d VMs still running after restart\n", len(runningVMs))
@@ -5702,7 +5723,7 @@ func (s *HTTPServer) autoStartVMs() {
 			// Start VM synchronously to ensure proper startup
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 
-			if err := s.manager.CreateMicroVM(ctx, vm); err != nil {
+			if err := s.manager.StartMicroVM(ctx, vm); err != nil {
 				fmt.Printf("❌ Failed to auto-start VM %s: %v\n", vmID, err)
 				vm.Status = models.MicroVMStatusError
 				cancel()
@@ -5714,7 +5735,7 @@ func (s *HTTPServer) autoStartVMs() {
 			cancel()
 
 			// Verify VM is actually running
-			if s.manager.IsVMProcessRunning(vmID) {
+			if s.manager.IsVMProcessRunningFor(vm) {
 				vm.Status = models.MicroVMStatusRunning
 				vm.UpdateLastActivity()
 				fmt.Printf("✅ Successfully auto-started VM %s\n", vmID)
@@ -5878,7 +5899,7 @@ func (s *HTTPServer) reconcileVMStates() {
 			continue
 		}
 
-		isRunning := s.manager.IsVMProcessRunning(vmID)
+		isRunning := s.manager.IsVMProcessRunningFor(vm)
 		if !isRunning {
 			fmt.Printf("⚠️  VM %s marked running but process is dead — marking as stopped\n", vmID)
 			vm.Status = models.MicroVMStatusStopped
@@ -5913,7 +5934,7 @@ func (s *HTTPServer) gracefulShutdown() {
 	fmt.Println("📊 Updating VM statuses before shutdown...")
 	s.vmsMutex.Lock()
 	for vmID, vm := range s.vms {
-		if s.manager.IsVMProcessRunning(vmID) {
+		if s.manager.IsVMProcessRunningFor(vm) {
 			// Mark as running but PRESERVE the auto_start setting
 			// If user explicitly disabled auto_start, don't re-enable it
 			vm.Status = models.MicroVMStatusRunning
@@ -6222,7 +6243,7 @@ func (s *HTTPServer) startFastDHCPDiscovery(vmID string, timeout time.Duration, 
 // checkAndFixTAPDevices checks all running VMs and fixes their TAP devices if needed
 func (s *HTTPServer) checkAndFixTAPDevices() {
 	for vmID, vm := range s.snapshotVMMap() {
-		if vm.Status == models.MicroVMStatusRunning && s.isVMActuallyRunning(vmID) {
+		if vm.Status == models.MicroVMStatusRunning && s.isVMActuallyRunning(vm) {
 			// Verify and fix TAP device
 			if err := s.verifyAndFixTAPDevice(vmID); err != nil {
 				fmt.Printf("⚠️  Failed to fix TAP device for VM %s: %v\n", vmID, err)
@@ -7120,7 +7141,7 @@ func (s *HTTPServer) startRebootWatcher() {
 					continue
 				}
 				// Skip if still active
-				if s.manager.IsVMProcessRunning(vmID) {
+				if s.manager.IsVMProcessRunningFor(vm) {
 					continue
 				}
 				// Skip if user disabled auto-start
@@ -7188,7 +7209,7 @@ func (s *HTTPServer) updateVMStatusCache() {
 			vmCopy := *vmInstance
 
 			// Update VM status from manager
-			if status, err := s.manager.GetMicroVMStatus(context.Background(), id); err == nil {
+			if status, err := s.manager.GetMicroVMStatusFor(context.Background(), vmInstance); err == nil {
 				vmCopy.Status = status
 			}
 
