@@ -1380,6 +1380,8 @@ func main() {
 	// Bandwidth management endpoint (live update without restart)
 	router.HandleFunc("/vms/{id}/bandwidth", server.updateBandwidthHandler).Methods("PUT")
 	router.HandleFunc("/vms/{id}/bandwidth", server.getBandwidthHandler).Methods("GET")
+	// QEMU install media (Windows ISO / virtio-win ISO) and boot order.
+	router.HandleFunc("/vms/{id}/qemu-media", server.updateQemuMediaHandler).Methods("PUT")
 	// Autoscaling endpoints
 	router.HandleFunc("/vms/{id}/autoscale", server.setAutoscaleHandler).Methods("PUT")
 	router.HandleFunc("/vms/{id}/autoscale", server.getAutoscaleHandler).Methods("GET")
@@ -7907,6 +7909,86 @@ func (s *HTTPServer) GetVM(id string) (*models.MicroVMInstance, error) {
 type BandwidthUpdateRequest struct {
 	BandwidthIngress string `json:"bandwidth_ingress,omitempty"` // e.g., "100mbit", "1gbit"
 	BandwidthEgress  string `json:"bandwidth_egress,omitempty"`  // e.g., "50mbit", "500kbit"
+}
+
+// updateQemuMediaHandler sets or clears install media for a stopped QEMU VM.
+// This is how a Windows installation is bootstrapped: create a blank/prepared
+// disk, attach the Windows and virtio-win ISOs, boot the installer over SPICE,
+// then PUT an empty body to boot the installed disk.
+func (s *HTTPServer) updateQemuMediaHandler(w http.ResponseWriter, r *http.Request) {
+	vmID := mux.Vars(r)["id"]
+	vm, exists := s.getVM(vmID)
+	if !exists {
+		http.Error(w, "VM not found", http.StatusNotFound)
+		return
+	}
+	if !vm.IsQEMU() {
+		http.Error(w, "install media is only supported for qemu VMs", http.StatusBadRequest)
+		return
+	}
+	if vm.Status == models.MicroVMStatusRunning || vm.Status == models.MicroVMStatusCreating ||
+		vm.Status == models.MicroVMStatusStopping {
+		http.Error(w, "stop the VM before changing install media", http.StatusConflict)
+		return
+	}
+
+	var req struct {
+		ISOs      []string `json:"isos"`
+		BootOrder string   `json:"boot_order"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+	isos := make([]string, 0, len(req.ISOs))
+	for _, iso := range req.ISOs {
+		iso = strings.TrimSpace(iso)
+		if iso == "" {
+			continue
+		}
+		if !filepath.IsAbs(iso) {
+			http.Error(w, fmt.Sprintf("ISO path %q must be absolute", iso), http.StatusBadRequest)
+			return
+		}
+		if strings.ContainsAny(iso, ",\r\n") {
+			http.Error(w, fmt.Sprintf("ISO path %q contains an unsupported character", iso), http.StatusBadRequest)
+			return
+		}
+		if info, err := os.Stat(iso); err != nil || info.IsDir() {
+			http.Error(w, fmt.Sprintf("ISO %q is not a readable file", iso), http.StatusBadRequest)
+			return
+		}
+		isos = append(isos, iso)
+	}
+	bootOrder := strings.ToLower(strings.TrimSpace(req.BootOrder))
+	for _, c := range bootOrder {
+		if !strings.ContainsRune("abcdn", c) {
+			http.Error(w, fmt.Sprintf("invalid boot_order %q", req.BootOrder), http.StatusBadRequest)
+			return
+		}
+	}
+
+	if vm.Metadata.Labels == nil {
+		vm.Metadata.Labels = make(map[string]string)
+	}
+	if len(isos) == 0 {
+		delete(vm.Metadata.Labels, models.LabelQEMUISOs)
+	} else {
+		vm.Metadata.Labels[models.LabelQEMUISOs] = strings.Join(isos, ",")
+	}
+	if bootOrder == "" {
+		delete(vm.Metadata.Labels, models.LabelQEMUBootOrder)
+	} else {
+		vm.Metadata.Labels[models.LabelQEMUBootOrder] = bootOrder
+	}
+	s.setVM(vmID, vm)
+	s.persistVMState()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"vm_id":      vmID,
+		"isos":       isos,
+		"boot_order": bootOrder,
+	})
 }
 
 // updateBandwidthHandler handles PUT /vms/{id}/bandwidth - update bandwidth limits live

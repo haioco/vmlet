@@ -62,6 +62,46 @@ func TestBuildArgvValidates(t *testing.T) {
 	}
 }
 
+func TestBuildArgvInstallMedia(t *testing.T) {
+	argv, err := BuildArgv(Spec{
+		ID:        "vm-1",
+		VCPUs:     2,
+		MemoryMB:  4096,
+		DiskPath:  "/dev/zvol/p/vm-1",
+		QMPPath:   "/run/q",
+		ISOs:      []string{"/isos/windows.iso", "/isos/virtio-win.iso"},
+		BootOrder: "dc",
+	})
+	if err != nil {
+		t.Fatalf("BuildArgv: %v", err)
+	}
+	joined := strings.Join(argv, " ")
+	for _, want := range []string{
+		"-drive file=/isos/windows.iso,media=cdrom,readonly=on",
+		"-drive file=/isos/virtio-win.iso,media=cdrom,readonly=on",
+		"-boot order=dc",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("argv missing %q\n%s", want, joined)
+		}
+	}
+}
+
+func TestBuildArgvRejectsBadDisplay(t *testing.T) {
+	base := Spec{ID: "vm-1", VCPUs: 1, MemoryMB: 1024, DiskPath: "/d", QMPPath: "/q"}
+	for _, display := range []*Display{
+		{Protocol: "rdp"},
+		{Protocol: "vnc", Port: 6000},
+		{Protocol: "spice", Password: "a,b"},
+	} {
+		spec := base
+		spec.Display = display
+		if _, err := BuildArgv(spec); err == nil {
+			t.Errorf("display %+v: BuildArgv() = nil, want error", display)
+		}
+	}
+}
+
 func TestBuildArgvBIOSDefaults(t *testing.T) {
 	argv, err := BuildArgv(Spec{
 		ID:       "vm-1",

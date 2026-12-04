@@ -64,6 +64,21 @@ func TestResolveQEMUDiskPrefersExternalRootfs(t *testing.T) {
 	}
 }
 
+func TestQEMUISOPaths(t *testing.T) {
+	vm := &models.MicroVMInstance{ID: "vm-qemu"}
+	if got := qemuISOPaths(vm); got != nil {
+		t.Fatalf("qemuISOPaths(empty) = %v, want nil", got)
+	}
+	vm.Metadata.Labels = map[string]string{
+		models.LabelQEMUISOs: "/isos/windows.iso, /isos/virtio-win.iso,",
+	}
+	got := qemuISOPaths(vm)
+	want := []string{"/isos/windows.iso", "/isos/virtio-win.iso"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("qemuISOPaths() = %v, want %v", got, want)
+	}
+}
+
 func TestQEMUDiskDeletionGuard(t *testing.T) {
 	// A prepared disk outside the storage backend must never be treated as
 	// owned just because its path lives in a label.

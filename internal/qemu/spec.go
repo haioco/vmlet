@@ -28,6 +28,11 @@ type Spec struct {
 
 	Display   *Display `json:"display,omitempty"`
 	HugePages bool     `json:"hugepages,omitempty"`
+	// ISOs are optional install/driver media. They are attached as read-only
+	// CD-ROMs; BootOrder="d" makes the first one boot before the disk so an
+	// operator can install Windows through SPICE, then clear the label.
+	ISOs      []string `json:"isos,omitempty"`
+	BootOrder string   `json:"boot_order,omitempty"`
 	Extra     []string `json:"extra,omitempty"`
 }
 
@@ -129,6 +134,26 @@ func BuildArgv(spec Spec) ([]string, error) {
 		"-device", "scsi-hd,drive=disk0,bus=scsi0.0,bootindex=1",
 	)
 
+	for _, iso := range spec.ISOs {
+		iso = strings.TrimSpace(iso)
+		if iso == "" {
+			continue
+		}
+		if strings.ContainsAny(iso, ",\r\n") {
+			return nil, fmt.Errorf("qemu: iso path %q contains an unsupported character", iso)
+		}
+		argv = append(argv, "-drive", "file="+iso+",media=cdrom,readonly=on")
+	}
+	if spec.BootOrder != "" {
+		order := strings.ToLower(strings.TrimSpace(spec.BootOrder))
+		for _, c := range order {
+			if !strings.ContainsRune("abcdn", c) {
+				return nil, fmt.Errorf("qemu: invalid boot order %q", spec.BootOrder)
+			}
+		}
+		argv = append(argv, "-boot", "order="+order)
+	}
+
 	if spec.TAP != "" {
 		queues := int(spec.VCPUs)
 		if queues > 8 {
@@ -150,6 +175,8 @@ func BuildArgv(spec Spec) ([]string, error) {
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "virtio-rng-pci",
 		"-device", "qemu-xhci,id=xhci",
+		"-device", "usb-kbd,bus=xhci.0",
+		"-device", "usb-tablet,bus=xhci.0",
 		"-device", "virtio-vga",
 	)
 
@@ -157,22 +184,39 @@ func BuildArgv(spec Spec) ([]string, error) {
 		argv = append(argv, "-serial", "file:"+spec.SerialLog)
 	}
 
-	if spec.Display != nil && strings.EqualFold(spec.Display.Protocol, "spice") {
-		port := spec.Display.Port
-		if port == 0 {
-			port = 5901
+	if spec.Display != nil {
+		protocol := strings.ToLower(strings.TrimSpace(spec.Display.Protocol))
+		switch protocol {
+		case "", "none":
+			argv = append(argv, "-display", "none")
+		case "spice":
+			port := spec.Display.Port
+			if port == 0 {
+				port = 5901
+			}
+			if port < 1024 || port > 65535 {
+				return nil, fmt.Errorf("qemu: spice port %d is out of range", port)
+			}
+			if strings.ContainsAny(spec.Display.Password, ",\r\n") {
+				return nil, fmt.Errorf("qemu: spice password must not contain commas or newlines")
+			}
+			spice := fmt.Sprintf("port=%d,addr=127.0.0.1,disable-ticketing=on", port)
+			if spec.Display.Password != "" {
+				spice = fmt.Sprintf("port=%d,addr=127.0.0.1,password=%s", port, spec.Display.Password)
+			}
+			argv = append(argv, "-spice", spice)
+		case "vnc":
+			port := spec.Display.Port
+			if port == 0 {
+				port = 5900
+			}
+			if port < 5900 || port > 5999 {
+				return nil, fmt.Errorf("qemu: vnc port %d must be between 5900 and 5999", port)
+			}
+			argv = append(argv, "-vnc", fmt.Sprintf("127.0.0.1:%d", port-5900))
+		default:
+			return nil, fmt.Errorf("qemu: unsupported display protocol %q", spec.Display.Protocol)
 		}
-		spice := fmt.Sprintf("port=%d,addr=127.0.0.1,disable-ticketing=on", port)
-		if spec.Display.Password != "" {
-			spice = fmt.Sprintf("port=%d,addr=127.0.0.1,password=%s", port, spec.Display.Password)
-		}
-		argv = append(argv, "-spice", spice)
-	} else if spec.Display != nil && strings.EqualFold(spec.Display.Protocol, "vnc") {
-		port := spec.Display.Port
-		if port == 0 {
-			port = 5900
-		}
-		argv = append(argv, "-vnc", fmt.Sprintf("127.0.0.1:%d", port-5900))
 	} else {
 		argv = append(argv, "-display", "none")
 	}

@@ -36,6 +36,10 @@ const (
 	LabelQEMUDiskPath   = "qemu_disk_path"
 	LabelQEMUDiskFormat = "qemu_disk_format"
 	LabelQEMUAllowBlank = "qemu_allow_blank"
+	// Optional install media, comma-separated absolute ISO paths, plus a
+	// QEMU boot order such as "d" to boot the installer before the disk.
+	LabelQEMUISOs      = "qemu_isos"
+	LabelQEMUBootOrder = "qemu_boot_order"
 )
 
 // Values for LabelStorageOwner.

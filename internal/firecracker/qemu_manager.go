@@ -296,9 +296,16 @@ func (m *Manager) writeQEMUSpec(vm *models.MicroVMInstance, diskPath string) err
 		OVMFVars:   vars,
 		Display:    display,
 		HugePages:  strings.EqualFold(vm.Label("qemu_hugepages"), "true"),
+		ISOs:       qemuISOPaths(vm),
+		BootOrder:  strings.TrimSpace(vm.Label(models.LabelQEMUBootOrder)),
 	}
 	if spec.Firmware == "" {
 		spec.Firmware = "bios"
+	}
+	for _, iso := range spec.ISOs {
+		if _, err := os.Stat(iso); err != nil {
+			return fmt.Errorf("qemu install media %s: %w", iso, err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(spec.QMPPath), 0755); err != nil {
 		return err
@@ -308,6 +315,21 @@ func (m *Manager) writeQEMUSpec(vm *models.MicroVMInstance, diskPath string) err
 		return err
 	}
 	return os.WriteFile(qemuSpecPath(m.workDir, vm.ID), data, 0600)
+}
+
+func qemuISOPaths(vm *models.MicroVMInstance) []string {
+	raw := strings.TrimSpace(vm.Label(models.LabelQEMUISOs))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if path := strings.TrimSpace(part); path != "" {
+			out = append(out, path)
+		}
+	}
+	return out
 }
 
 func (m *Manager) startQEMUUnit(ctx context.Context, vm *models.MicroVMInstance) error {
