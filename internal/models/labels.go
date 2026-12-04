@@ -23,6 +23,19 @@ const (
 	// the VM's config.json. Adopted VMs keep their original config verbatim
 	// until an operator explicitly takes ownership.
 	LabelConfigManaged = "config_managed"
+	// LabelHypervisor persists the hypervisor choice on stores that predate
+	// the hypervisor column. Values: "firecracker" or "qemu".
+	LabelHypervisor = "vmlet_hypervisor"
+	// LabelFirmware persists "bios" or "uefi".
+	LabelFirmware = "vmlet_firmware"
+	// LabelOSFamily persists "linux" or "windows".
+	LabelOSFamily = "vmlet_os_family"
+	// LabelDisplay persists the JSON-encoded DisplayConfig.
+	LabelDisplay = "vmlet_display"
+	// QEMU disk/image hints. The disk itself is a raw zvol or raw file.
+	LabelQEMUDiskPath   = "qemu_disk_path"
+	LabelQEMUDiskFormat = "qemu_disk_format"
+	LabelQEMUAllowBlank = "qemu_allow_blank"
 )
 
 // Values for LabelStorageOwner.

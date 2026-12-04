@@ -562,6 +562,14 @@ type CreateVMRequest struct {
 	// node, where everything is local anyway.
 	NodeID string `json:"node_id,omitempty"`
 
+	// Hypervisor selects Firecracker (Linux microVMs, default) or QEMU/KVM
+	// (Windows and UEFI guests). QEMU guests need a prepared disk; see
+	// external_rootfs_path / qemu_disk_path labels.
+	Hypervisor models.Hypervisor     `json:"hypervisor,omitempty"`
+	Firmware   models.Firmware       `json:"firmware,omitempty"`
+	OSFamily   models.OSFamily       `json:"os_family,omitempty"`
+	Display    *models.DisplayConfig `json:"display,omitempty"`
+
 	// SpreadGroup asks placement to put this VM on the node with the fewest
 	// VMs carrying the same group, so a set of N VMs lands on N nodes when the
 	// cluster has them. Empty keeps the default least-allocated placement.
@@ -666,6 +674,10 @@ type VMStatusResponse struct {
 	Name        string                  `json:"name"`
 	Status      string                  `json:"status"`
 	ImageName   string                  `json:"image_name,omitempty"` // Added for CLI list display
+	Hypervisor  models.Hypervisor       `json:"hypervisor,omitempty"`
+	Firmware    models.Firmware         `json:"firmware,omitempty"`
+	OSFamily    models.OSFamily         `json:"os_family,omitempty"`
+	Display     *models.DisplayConfig   `json:"display,omitempty"`
 	Resources   ResourceSpecs           `json:"resources"`
 	Network     models.NetworkInfo      `json:"network"` // Use models.NetworkInfo to include bandwidth fields
 	Storage     StorageInfo             `json:"storage"`
@@ -1320,6 +1332,7 @@ func main() {
 	router.HandleFunc("/vms/{id}/stats", server.getVMStatsHandler).Methods("GET")
 	// Host resource stats endpoint
 	router.HandleFunc("/resources/host", server.getHostResourcesHandler).Methods("GET")
+	router.HandleFunc("/host/capabilities", server.getHostCapabilitiesHandler).Methods("GET")
 	// Queue visibility endpoint
 	router.HandleFunc("/queue/creation", server.getCreationQueueStatus).Methods("GET")
 	router.HandleFunc("/vms", server.createVMHandler).Methods("POST")
@@ -1609,6 +1622,13 @@ func (s *HTTPServer) healthHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // getHostResourcesHandler returns overall host resource statistics
+// getHostCapabilitiesHandler reports optional host backends (currently QEMU)
+// so the API and UI can tell Windows/UEFI support from Firecracker-only.
+func (s *HTTPServer) getHostCapabilitiesHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.manager.QEMUCapabilities())
+}
+
 func (s *HTTPServer) getHostResourcesHandler(w http.ResponseWriter, r *http.Request) {
 	monitor := s.getOrInitResourceMonitor()
 
@@ -1835,6 +1855,61 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 	var vcpus, memoryMB, storageMB uint32
 	var imageID string
 
+	// A VM is a Firecracker microVM unless it explicitly asks for QEMU.
+	// Firecracker cannot boot Windows or UEFI guests, so refuse those
+	// combinations instead of failing later in the boot path.
+	hypervisor := req.Hypervisor
+	if hypervisor == "" {
+		hypervisor = models.HypervisorFirecracker
+	}
+	if hypervisor != models.HypervisorFirecracker && hypervisor != models.HypervisorQEMU {
+		http.Error(w, fmt.Sprintf("unsupported hypervisor %q", hypervisor), http.StatusBadRequest)
+		return
+	}
+
+	osFamily := req.OSFamily
+	if osFamily == "" {
+		osFamily = models.OSFamilyLinux
+	}
+	if osFamily != models.OSFamilyLinux && osFamily != models.OSFamilyWindows {
+		http.Error(w, fmt.Sprintf("unsupported os_family %q", osFamily), http.StatusBadRequest)
+		return
+	}
+
+	firmware := req.Firmware
+	if firmware == "" {
+		if hypervisor == models.HypervisorQEMU && osFamily == models.OSFamilyWindows {
+			firmware = models.FirmwareUEFI
+		} else {
+			firmware = models.FirmwareBIOS
+		}
+	}
+	if firmware != models.FirmwareBIOS && firmware != models.FirmwareUEFI {
+		http.Error(w, fmt.Sprintf("unsupported firmware %q", firmware), http.StatusBadRequest)
+		return
+	}
+
+	display := req.Display
+	if display != nil && display.Protocol != "" {
+		switch display.Protocol {
+		case "spice", "vnc", "none":
+		default:
+			http.Error(w, fmt.Sprintf("unsupported display protocol %q", display.Protocol), http.StatusBadRequest)
+			return
+		}
+	}
+
+	if hypervisor == models.HypervisorFirecracker {
+		if osFamily == models.OSFamilyWindows || firmware == models.FirmwareUEFI {
+			http.Error(w, "Windows/UEFI guests require hypervisor=qemu", http.StatusUnprocessableEntity)
+			return
+		}
+		if display != nil && display.Protocol != "" && display.Protocol != "none" {
+			http.Error(w, "graphical console requires hypervisor=qemu", http.StatusUnprocessableEntity)
+			return
+		}
+	}
+
 	// New format (from CLI)
 	if req.ResourceSpecs.VCPUs > 0 || req.ResourceSpecs.MemoryMB > 0 || req.ResourceSpecs.StorageMB > 0 {
 		vcpus = req.ResourceSpecs.VCPUs
@@ -1876,8 +1951,15 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 		fmt.Printf("   Image from legacy ImageID: %s\n", imageID)
 	} else {
 		// Default
-		imageID = "alpine-3.18"
-		fmt.Printf("   Using default image: %s\n", imageID)
+		if hypervisor == models.HypervisorQEMU {
+			// QEMU guests use a prepared disk; there is no image catalog
+			// entry to resolve. The disk label is validated below.
+			imageID = "qemu-prepared"
+			fmt.Printf("   Using prepared QEMU disk (no image catalog entry)\n")
+		} else {
+			imageID = "alpine-3.18"
+			fmt.Printf("   Using default image: %s\n", imageID)
+		}
 	}
 
 	// Handle network mode configuration
@@ -1918,9 +2000,14 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 			networkMode = models.NetworkModeNAT
 		}
 	} else {
-		// An OVN node prefers the overlay; a bridge node keeps the existing
-		// auto-detect below. Both are per-VM overridable by "mode".
-		if s.manager != nil && s.manager.DefaultNetworkMode() == models.NetworkModeOVN {
+		// QEMU guests default to DHCP on the internal bridge: they are
+		// usually Windows images with no cloud-init to apply a static IP.
+		if hypervisor == models.HypervisorQEMU {
+			networkMode = models.NetworkModeDHCP
+			fmt.Printf("   ℹ️  QEMU guest: defaulting to DHCP networking\n")
+		} else if s.manager != nil && s.manager.DefaultNetworkMode() == models.NetworkModeOVN {
+			// An OVN node prefers the overlay; a bridge node keeps the
+			// existing auto-detect below. Both are per-VM overridable by "mode".
 			networkMode = models.NetworkModeOVN
 			fmt.Printf("   ℹ️  Using OVN mode (this host runs the overlay by default)\n")
 		} else {
@@ -1949,14 +2036,16 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Validate image selection
-	if _, err := s.imageManager.GetImage(imageID); err != nil {
-		fmt.Printf("❌ Debug: Image validation failed for '%s': %v\n", imageID, err)
-		http.Error(w, fmt.Sprintf("Invalid image ID: %s", imageID), http.StatusBadRequest)
-		return
+	// Validate image selection. QEMU guests are created from a prepared disk
+	// (Windows or any other OS) and have no entry in the Linux image catalog.
+	if hypervisor != models.HypervisorQEMU {
+		if _, err := s.imageManager.GetImage(imageID); err != nil {
+			fmt.Printf("❌ Debug: Image validation failed for '%s': %v\n", imageID, err)
+			http.Error(w, fmt.Sprintf("Invalid image ID: %s", imageID), http.StatusBadRequest)
+			return
+		}
+		fmt.Printf("✅ Debug: Image validation passed for '%s'\n", imageID)
 	}
-
-	fmt.Printf("✅ Debug: Image validation passed for '%s'\n", imageID)
 
 	log.Printf("🔍 DEBUG LINE 467: About to create VM instance\n")
 
@@ -1969,9 +2058,13 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 	fmt.Printf("🔍 DEBUG LINE 475: VM ID set to %s\n", vmID)
 
 	microvm := &models.MicroVMInstance{
-		ID:     vmID,
-		NodeID: s.selfNodeID(),
-		Status: models.MicroVMStatusCreating,
+		ID:         vmID,
+		NodeID:     s.selfNodeID(),
+		Status:     models.MicroVMStatusCreating,
+		Hypervisor: hypervisor,
+		Firmware:   firmware,
+		OSFamily:   osFamily,
+		Display:    display,
 		Resources: models.ResourceSpecs{
 			VCPUs:     vcpus,
 			MemoryMB:  memoryMB,
@@ -2089,6 +2182,21 @@ func (s *HTTPServer) createVMHandler(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			microvm.Metadata.Labels[k] = v
+		}
+	}
+
+	// QEMU guests boot from a prepared disk (typically a Windows image
+	// converted to a raw zvol). There is no image catalog entry to build
+	// one, so fail early instead of creating a VM that cannot start.
+	if hypervisor == models.HypervisorQEMU {
+		disk := strings.TrimSpace(microvm.Metadata.Labels[models.LabelExternalRootfs])
+		if disk == "" {
+			disk = strings.TrimSpace(microvm.Metadata.Labels[models.LabelQEMUDiskPath])
+		}
+		allowBlank := strings.EqualFold(microvm.Metadata.Labels[models.LabelQEMUAllowBlank], "true")
+		if disk == "" && !allowBlank {
+			http.Error(w, "QEMU guests require a prepared disk: set labels.external_rootfs_path or labels.qemu_disk_path (or qemu_allow_blank=true for an empty volume)", http.StatusBadRequest)
+			return
 		}
 	}
 
@@ -2384,9 +2492,10 @@ func (s *HTTPServer) startVMHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Auto-regenerate config.json from DB state if missing (e.g. after JSON→SQLite migration).
 	// Delegated VMs are owned by their source platform: never write their config.
+	// QEMU guests keep their own spec.json and have no Firecracker config.
 	workDir := resolveWorkDir()
 	configPath := filepath.Join(workDir, "microvms", vmID, "config.json")
-	if !vm.IsDelegated() {
+	if !vm.IsDelegated() && !vm.IsQEMU() {
 		if _, statErr := os.Stat(configPath); os.IsNotExist(statErr) {
 			log.Printf("⚠️  config.json missing for VM %s — regenerating from DB state", vmID)
 			if regenErr := regenerateVMConfigJSON(vm); regenErr != nil {
@@ -7047,11 +7156,15 @@ func (s *HTTPServer) buildVMStatusResponse(vm *models.MicroVMInstance) *VMStatus
 	// (models.NetworkInfo doesn't have these fields)
 
 	return &VMStatusResponse{
-		ID:        vm.ID,
-		NodeID:    vm.NodeID,
-		Name:      name,
-		Status:    string(vm.Status),
-		ImageName: imageName, // Include image name for CLI display
+		ID:         vm.ID,
+		NodeID:     vm.NodeID,
+		Name:       name,
+		Status:     string(vm.Status),
+		ImageName:  imageName, // Include image name for CLI display
+		Hypervisor: models.Hypervisor(vm.HypervisorName()),
+		Firmware:   vm.Firmware,
+		OSFamily:   vm.OSFamily,
+		Display:    vm.Display,
 		Resources: ResourceSpecs{
 			VCPUs:     vm.Resources.VCPUs,
 			MemoryMB:  vm.Resources.MemoryMB,

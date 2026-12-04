@@ -250,6 +250,11 @@ func (s *SQLiteStorage) SaveVM(vm *models.MicroVMInstance) error {
 		return fmt.Errorf("failed to clear metadata: %w", err)
 	}
 
+	if err := persistHypervisorLabels(vm); err != nil {
+		tx.Rollback()
+		return err
+	}
+
 	if vm.Metadata.Labels != nil {
 		for key, value := range vm.Metadata.Labels {
 			if key != "image_id" && key != "image_name" { // Already handled above
@@ -340,6 +345,9 @@ func (s *SQLiteStorage) LoadVM(vmID string) (*models.MicroVMInstance, error) {
 		}
 		vm.Metadata.Labels[key] = value
 	}
+	if err := hydrateHypervisorLabels(&vm); err != nil {
+		return nil, err
+	}
 
 	// Load IPv4 addons
 	rows, err = s.db.Query(`
@@ -419,6 +427,69 @@ func (s *SQLiteStorage) LoadAllVMs() (map[string]*models.MicroVMInstance, error)
 func (s *SQLiteStorage) DeleteVM(vmID string) error {
 	_, err := s.db.Exec("DELETE FROM vms WHERE id = ?", vmID)
 	return err
+}
+
+func persistHypervisorLabels(vm *models.MicroVMInstance) error {
+	if vm == nil {
+		return nil
+	}
+	hypervisor := string(vm.Hypervisor)
+	if hypervisor == "" && vm.HypervisorName() == string(models.HypervisorQEMU) {
+		hypervisor = string(models.HypervisorQEMU)
+	}
+	firmware := string(vm.Firmware)
+	osFamily := string(vm.OSFamily)
+	if hypervisor == "" && firmware == "" && osFamily == "" && vm.Display == nil {
+		return nil
+	}
+
+	if vm.Metadata.Labels == nil {
+		vm.Metadata.Labels = make(map[string]string)
+	}
+	if hypervisor != "" {
+		vm.Metadata.Labels[models.LabelHypervisor] = hypervisor
+	}
+	if firmware != "" {
+		vm.Metadata.Labels[models.LabelFirmware] = firmware
+	}
+	if osFamily != "" {
+		vm.Metadata.Labels[models.LabelOSFamily] = osFamily
+	}
+	if vm.Display != nil {
+		data, err := json.Marshal(vm.Display)
+		if err != nil {
+			return fmt.Errorf("failed to encode display config: %w", err)
+		}
+		vm.Metadata.Labels[models.LabelDisplay] = string(data)
+	}
+	return nil
+}
+
+func hydrateHypervisorLabels(vm *models.MicroVMInstance) error {
+	if vm == nil || vm.Metadata.Labels == nil {
+		return nil
+	}
+	if value := strings.TrimSpace(vm.Metadata.Labels[models.LabelHypervisor]); value != "" {
+		vm.Hypervisor = models.Hypervisor(value)
+	}
+	if value := strings.TrimSpace(vm.Metadata.Labels[models.LabelFirmware]); value != "" {
+		vm.Firmware = models.Firmware(value)
+	}
+	if value := strings.TrimSpace(vm.Metadata.Labels[models.LabelOSFamily]); value != "" {
+		vm.OSFamily = models.OSFamily(value)
+	}
+	if value := strings.TrimSpace(vm.Metadata.Labels[models.LabelDisplay]); value != "" {
+		var display models.DisplayConfig
+		if err := json.Unmarshal([]byte(value), &display); err != nil {
+			return fmt.Errorf("failed to decode display config: %w", err)
+		}
+		vm.Display = &display
+	}
+	delete(vm.Metadata.Labels, models.LabelHypervisor)
+	delete(vm.Metadata.Labels, models.LabelFirmware)
+	delete(vm.Metadata.Labels, models.LabelOSFamily)
+	delete(vm.Metadata.Labels, models.LabelDisplay)
+	return nil
 }
 
 // Close closes the database connection

@@ -190,6 +190,9 @@ func (m *Manager) GetMicroVMStatusFor(ctx context.Context, vm *models.MicroVMIns
 			return models.MicroVMStatusStopped, nil
 		}
 	}
+	if vm.IsQEMU() {
+		return m.qemuStatus(ctx, vm)
+	}
 	return m.GetMicroVMStatus(ctx, vm.ID)
 }
 
@@ -205,6 +208,9 @@ func (m *Manager) IsVMProcessRunningFor(vm *models.MicroVMInstance) bool {
 			return false
 		}
 		return unitIsActive(unit)
+	}
+	if vm.IsQEMU() {
+		return qemuUnitIsActive(qemuUnitName(vm.ID))
 	}
 	return m.IsVMProcessRunning(vm.ID)
 }
@@ -222,6 +228,9 @@ func (m *Manager) GetVMProcessInfoFor(vm *models.MicroVMInstance) (*models.Proce
 			return nil, fmt.Errorf("%w: VM %s", ErrDelegatedUnitMissing, vm.ID)
 		}
 		return m.getUnitProcessInfo(unit, vm.ID)
+	}
+	if vm.IsQEMU() {
+		return m.qemuProcessInfo(vm)
 	}
 	return m.GetVMProcessInfo(vm.ID)
 }

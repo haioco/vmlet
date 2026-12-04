@@ -449,6 +449,9 @@ func (m *Manager) CreateMicroVM(ctx context.Context, microvm *models.MicroVMInst
 	if microvm == nil {
 		return fmt.Errorf("microvm cannot be nil")
 	}
+	if microvm.IsQEMU() {
+		return m.createQEMUMicroVM(ctx, microvm)
+	}
 
 	// Update status to creating
 	microvm.Status = models.MicroVMStatusCreating
@@ -1168,6 +1171,9 @@ func (m *Manager) StartMicroVM(ctx context.Context, microvm *models.MicroVMInsta
 	if microvm.IsDelegated() {
 		return m.StartDelegatedMicroVM(ctx, microvm)
 	}
+	if microvm.IsQEMU() {
+		return m.startQEMUMicroVM(ctx, microvm)
+	}
 
 	// Keep the OVN allocator's subnet selection in sync with the persisted VM:
 	// a restart empties the in-process cache, and reallocating later must not
@@ -1269,6 +1275,9 @@ func (m *Manager) StopMicroVM(ctx context.Context, microvm *models.MicroVMInstan
 	if microvm.IsDelegated() {
 		return m.StopDelegatedMicroVM(ctx, microvm, force)
 	}
+	if microvm.IsQEMU() {
+		return m.stopQEMUMicroVM(ctx, microvm, force)
+	}
 
 	if !microvm.CanBeStopped() && !force {
 		return fmt.Errorf("microvm %s cannot be stopped, current status: %s", microvm.ID, microvm.Status)
@@ -1308,6 +1317,9 @@ func (m *Manager) DeleteMicroVM(ctx context.Context, microvm *models.MicroVMInst
 	// would destroy its zvol. Fail before touching anything.
 	if err := guardForeignVolume(microvm); err != nil {
 		return err
+	}
+	if microvm.IsQEMU() {
+		return m.deleteQEMUMicroVM(ctx, microvm)
 	}
 
 	// Step 1: Stop the microVM if it's running (force stop to ensure it stops).
@@ -1497,6 +1509,9 @@ func (m *Manager) DeleteMicroVM(ctx context.Context, microvm *models.MicroVMInst
 func (m *Manager) GetMicroVMStatus(ctx context.Context, microvmID string) (models.MicroVMStatus, error) {
 	if microvmID == "" {
 		return models.MicroVMStatusError, fmt.Errorf("microvmID cannot be empty")
+	}
+	if _, err := os.Stat(qemuSpecPath(m.workDir, microvmID)); err == nil {
+		return m.qemuStatus(ctx, &models.MicroVMInstance{ID: microvmID})
 	}
 
 	// Check if firecracker process is running using PID file and process check
@@ -1742,6 +1757,9 @@ func serviceActiveState(serviceName string) string {
 // so re-issued StartMicroVM while the guest was already booting and produced
 // spurious restarts of running VMs (observed in the image E2E run).
 func (m *Manager) IsVMProcessRunning(vmID string) bool {
+	if _, err := os.Stat(qemuSpecPath(m.workDir, vmID)); err == nil {
+		return qemuUnitIsActive(qemuUnitName(vmID))
+	}
 	serviceName := m.ServiceName(vmID)
 
 	output, _ := exec.Command("systemctl", "is-active", serviceName).CombinedOutput()

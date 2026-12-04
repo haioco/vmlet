@@ -1,0 +1,17 @@
+# Managed by vmlet - do not edit; regenerated on VM start.
+[Unit]
+Description=vmlet QEMU guest %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VMLET_QEMU_STATE_ROOT=@STATE_ROOT@
+ExecStart=@RUNNER@ %i
+Restart=no
+KillMode=mixed
+TimeoutStopSec=180
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

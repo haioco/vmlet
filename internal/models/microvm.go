@@ -45,6 +45,39 @@ const (
 	NetworkModePreWired NetworkMode = "prewired"
 )
 
+// Hypervisor selects the process that runs the guest. Firecracker is the
+// default (Linux kernels); QEMU/KVM is required for Windows and UEFI guests.
+type Hypervisor string
+
+const (
+	HypervisorFirecracker Hypervisor = "firecracker"
+	HypervisorQEMU        Hypervisor = "qemu"
+)
+
+// Firmware selects the guest firmware. Firecracker only boots a Linux kernel
+// directly; UEFI is a QEMU-only feature.
+type Firmware string
+
+const (
+	FirmwareBIOS Firmware = "bios"
+	FirmwareUEFI Firmware = "uefi"
+)
+
+// OSFamily describes the guest operating system family.
+type OSFamily string
+
+const (
+	OSFamilyLinux   OSFamily = "linux"
+	OSFamilyWindows OSFamily = "windows"
+)
+
+// DisplayConfig describes the optional guest display endpoint.
+type DisplayConfig struct {
+	Protocol string `json:"protocol,omitempty"` // "spice" or "vnc"
+	Password string `json:"password,omitempty"`
+	Port     int    `json:"port,omitempty"`
+}
+
 // ResourceSpecs defines the resource requirements for a microVM
 type ResourceSpecs struct {
 	VCPUs     uint32 `json:"vcpus" validate:"required,min=1,max=16"`
@@ -151,6 +184,10 @@ type MicroVMInstance struct {
 	ID                  string           `json:"id"`
 	NodeID              string           `json:"node_id"`
 	Status              MicroVMStatus    `json:"status"`
+	Hypervisor          Hypervisor       `json:"hypervisor,omitempty"`
+	Firmware            Firmware         `json:"firmware,omitempty"`
+	OSFamily            OSFamily         `json:"os_family,omitempty"`
+	Display             *DisplayConfig   `json:"display,omitempty"`
 	Resources           ResourceSpecs    `json:"resources"`
 	Storage             StorageConfig    `json:"storage"`
 	Network             NetworkInfo      `json:"network"`
@@ -162,6 +199,21 @@ type MicroVMInstance struct {
 	TrafficEgressBytes  uint64           `json:"traffic_egress_bytes"`  // Total bytes transmitted since last reset
 	Autoscale           *AutoscaleConfig `json:"autoscale,omitempty"`   // Per-VM autoscaling configuration
 	Vsock               *VsockConfig     `json:"vsock,omitempty"`       // Vsock configuration for host-guest communication
+}
+
+// HypervisorName returns the configured hypervisor, defaulting to Firecracker
+// for records created before the field existed.
+func (m *MicroVMInstance) HypervisorName() string {
+	if m == nil || m.Hypervisor == "" {
+		return string(HypervisorFirecracker)
+	}
+	return string(m.Hypervisor)
+}
+
+// IsQEMU reports whether this guest must be run by QEMU/KVM rather than
+// Firecracker.
+func (m *MicroVMInstance) IsQEMU() bool {
+	return m != nil && m.Hypervisor == HypervisorQEMU
 }
 
 // Validate validates the MicroVMInstance fields
